@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { upsertArtworks } from "./db.js";
 import { europeanaSize } from "./europeana-size.js";
+import { EU_FILTERS, EU_PROVIDERS, europeanaArtwork, europeanaKey } from "./museums/europeana.js";
 import { getJson, mapLimit } from "./http.js";
 import type { Artwork, MuseumSource } from "./types.js";
 
@@ -340,39 +341,17 @@ async function smithsonian() {
 }
 
 // ---- Europeana (EU aggregator): needs EUROPEANA_API_KEY (api/.env) --------------------------
-// Curated art museums only (Rijksmuseum and SMK are ingested directly above); public-domain mark / CC0 items only.
-// Finnish National Gallery (401) and Mauritshuis (403) originals can't be fetched, so they are left out.
-const EU_PROVIDERS = ["Nationalmuseum Sweden", "Slovak national gallery"];
-// Only image hosts that actually serve the file; Nationalmuseum's legacy eMuseumPlus links now return HTML.
-const EU_IMAGE_HOSTS = ["nationalmuseumse.iiifhosting.com", "www.webumenia.sk"];
-
 async function europeana() {
-  const key = process.env.EUROPEANA_API_KEY;
-  if (!key) throw new Error("EUROPEANA_API_KEY is not set (add it to api/.env)");
+  const key = europeanaKey();
   const ROWS = 100;
   while (!state.europeana.done && !overBudget()) {
     const provider = EU_PROVIDERS[state.europeana.provider];
     if (!provider) { state.europeana.done = true; save(); break; }
     const params = new URLSearchParams({ wskey: key, query: "what:painting OR proxy_dc_type:painting", rows: String(ROWS), cursor: state.europeana.cursor, profile: "standard", media: "true" });
-    for (const qf of ["TYPE:IMAGE", "RIGHTS:*publicdomain*", "MIME_TYPE:image/jpeg", "IMAGE_SIZE:large OR IMAGE_SIZE:extra_large", `DATA_PROVIDER:"${provider}"`]) params.append("qf", qf);
+    for (const qf of [...EU_FILTERS, `DATA_PROVIDER:"${provider}"`]) params.append("qf", qf);
     const res = await getJson<any>(`https://api.europeana.eu/record/v2/search.json?${params}`, 4);
     const items: any[] = res.items ?? [];
-    const out: Artwork[] = [];
-    for (const it of items) {
-      const image = arr(it.edmIsShownBy)[0] as string | undefined;
-      const title = arr(it.title)[0] as string | undefined;
-      const rights = arr(it.rights)[0] as string | undefined;
-      if (!image || !title || !EU_IMAGE_HOSTS.includes(new URL(image).host) || !/publicdomain\/(mark|zero)/.test(rights ?? "")) continue;
-      const sourceId = String(it.id).replace(/^\//, "");
-      const preview = arr(it.edmPreview)[0] as string | undefined;
-      out.push({
-        id: `europeana:${sourceId}`, source: "europeana", sourceId, title, artist: arr(it.dcCreator).find((c: string) => !/^https?:/.test(c))?.replace(/\s*\(.*$/, "").trim() || "Unknown",
-        originalImageUrl: image.replace(/^http:/, "https:"), thumbnailUrl: preview ? `${preview}&size=w400` : undefined,
-        year: arr(it.year)[0] || undefined, isPublicDomain: true, sourceMuseum: arr(it.dataProvider)[0] ?? provider,
-        license: rights!.includes("zero") ? "CC0" : "Public Domain",
-        sourceUrl: `https://www.europeana.eu/item/${sourceId}`,
-      });
-    }
+    const out = items.map((it) => europeanaArtwork(it, provider)).filter((a): a is Artwork => !!a);
     await mapLimit(out, 5, async (a) => Object.assign(a, await europeanaSize(a.originalImageUrl, a.sourceId, key)));
     await flush(out);
     if (!res.nextCursor || !items.length) { state.europeana.provider++; state.europeana.cursor = "*"; } else state.europeana.cursor = res.nextCursor;

@@ -1,12 +1,13 @@
 import { aic } from "./museums/aic.js";
 import { cleveland } from "./museums/cleveland.js";
+import { europeana } from "./museums/europeana.js";
 import { met } from "./museums/met.js";
 import type { Artwork, ClientSource, MuseumClient, SearchOptions } from "./types.js";
 
 export * from "./types.js";
-export { aic, cleveland, met };
+export { aic, cleveland, europeana, met };
 
-export const clients: Record<ClientSource, MuseumClient> = { met, cleveland, aic };
+export const clients: Record<ClientSource, MuseumClient> = { met, cleveland, aic, europeana };
 
 /** Search all (or selected) museums in parallel; a failing museum doesn't break the others. */
 export async function searchAll(
