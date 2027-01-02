@@ -15,9 +15,3 @@ export function searchFilter(input: string): string | null {
   const patterns = INDEXABLE.test(q) ? [`%${q}%`] : [`${q}%`, `% ${q}%`];
   return ["title", "artist"].flatMap((col) => patterns.map((p) => `${col}.ilike.${p}`)).join(",");
 }
-
-/**
- * True when a search found so few rows that reading and sorting all of them beats walking the table in id
- * order. The two cost about the same near 5,000 of 200,000 rows. An estimate is not trusted: it can be far off.
- */
-export const isFewMatches = (count: { n: number | null; exact: boolean }) => count.exact && count.n != null && count.n <= 5000;

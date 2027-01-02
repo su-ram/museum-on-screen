@@ -1,6 +1,6 @@
 import { db, wallpaperUrl } from "./supabase";
-import { fixTotal, shuffleRanges } from "./paging";
-import { isFewMatches, searchFilter } from "./search";
+import { fixTotal, isUuid, planAfter, planBefore, seedStart, ttlCache, type Step } from "./paging";
+import { searchFilter } from "./search";
 import { HIDDEN_MUSEUMS, ORIENTATIONS, type DeviceType, type FitMode, type Orientation } from "./devices";
 
 export interface Wallpaper {
@@ -56,17 +56,35 @@ function rng(seed: number) {
   };
 }
 
-/** All public-domain artworks in the DB (wallpapers may or may not be pre-generated). Never calls the museum APIs. */
-export async function listArtworks(opts: { q?: string; museum?: string; orientation?: Orientation; page?: number; shuffle?: number } = {}) {
-  const page = Math.max(1, opts.page ?? 1);
-  const search = opts.q?.trim() ? searchFilter(opts.q) : undefined;
-  if (search === null) return { artworks: [], total: 0, page }; // only symbols: nothing can match
-  const seed = opts.shuffle && Number.isFinite(opts.shuffle) ? Math.floor(opts.shuffle) : 0;
+/** Searches are only counted this far; beyond it the gallery says "1,000점 이상". Also PostgREST's default row limit. */
+const SEARCH_COUNT_CAP = 1000;
+/** Up to this many matches, reading and sorting all of them beats walking 200,000 rows in id order. */
+const FEW_MATCHES = 5000;
 
-  const base = (count?: "exact" | "planned" | "estimated", head = false) => {
+interface Count { total: number | null; capped: boolean; few: boolean }
+const counts = ttlCache<Count>(10 * 60 * 1000);
+
+/**
+ * All public-domain artworks in the DB (wallpapers may or may not be pre-generated). Never calls the museum APIs.
+ * Paging is keyset-based: `after` = last id of the previous page, `before` = first id of the next page. `page` is
+ * only the displayed number. A shuffle seed picks the start point of a wrapped id order (no counting needed).
+ */
+export async function listArtworks(
+  opts: { q?: string; museum?: string; orientation?: Orientation; page?: number; shuffle?: number; after?: string; before?: string } = {},
+) {
+  const search = opts.q?.trim() ? searchFilter(opts.q) : undefined;
+  const seed = opts.shuffle && Number.isFinite(opts.shuffle) ? Math.floor(opts.shuffle) : 0;
+  const after = isUuid(opts.after) ? opts.after.toLowerCase() : null;
+  const before = !after && isUuid(opts.before) ? opts.before.toLowerCase() : null;
+  const page = after || before ? Math.max(1, Math.floor(opts.page ?? 1)) : 1; // no cursor => first page
+  const start = seed ? seedStart(rng(seed)) : null;
+  // Only symbols were typed: nothing can match.
+  if (search === null) return { artworks: [], total: 0, capped: false, page: 1, hasMore: false, firstId: null, lastId: null };
+
+  const base = (columns: string, count?: "exact" | "planned" | "estimated") => {
     let query = db()
       .from("artworks")
-      .select(head ? "id" : `${COLS}, wallpapers(${WP})`, count ? { count, head } : { head })
+      .select(columns, count ? { count, head: true } : undefined)
       .eq("is_public_domain", true)
       .not("museum", "in", `(${HIDDEN_MUSEUMS.join(",")})`);
     if (opts.museum) query = query.eq("museum", opts.museum);
@@ -75,63 +93,77 @@ export async function listArtworks(opts: { q?: string; museum?: string; orientat
     if (search) query = query.or(search);
     return query;
   };
-  // Random-looking but stable order: ids are random v4 UUIDs, so museums and artists come out mixed
-  // (instead of A–Z by artist, where one name can fill a whole page) and paging stays consistent.
-  // Rows are fetched WITHOUT a count (#16): with count=planned PostgREST answers 416 (PGRST103) whenever
-  // the offset is past the planner's estimate, which broke every page after the first.
-  const range = async (from: number, to: number, fewMatches = false) => {
-    if (to < from) return [] as Raw[];
-    // For a rare word, "order by id limit 100" makes Postgres walk the whole table in id order looking for
-    // matches. focal_point_x has no index and is the same on every row, so putting it first keeps the order
-    // but makes Postgres collect the matches from the search index instead (#24).
-    const query = fewMatches ? base().order("focal_point_x").order("id") : base().order("id");
-    const res = await query.range(from, to);
-    if (res.error) throw new Error(res.error.message);
-    return (res.data ?? []) as unknown as Raw[];
+
+  // Random-looking but stable order: ids are random v4 UUIDs, so museums and artists come out mixed.
+  // Rows are fetched without a count (#16), one more than shown to know whether another page follows.
+  const read = async (steps: Step[], few: boolean) => {
+    let rows: Raw[] = [];
+    for (const s of steps) {
+      const need = PAGE_SIZE + 1 - rows.length;
+      if (need <= 0) break;
+      let query = base(`${COLS}, wallpapers(${WP})`);
+      if (s.gt) query = query.gt("id", s.gt);
+      if (s.gte) query = query.gte("id", s.gte);
+      if (s.lt) query = query.lt("id", s.lt);
+      // For a rare word, "order by id limit 100" makes Postgres walk the whole table in id order looking for
+      // matches. focal_point_x has no index and is the same on every row, so putting it first keeps the order
+      // but makes Postgres collect the matches from the search index instead (#24).
+      if (few) query = query.order("focal_point_x");
+      const res = await query.order("id", { ascending: s.asc }).limit(need);
+      if (res.error) throw new Error(res.error.message);
+      rows = rows.concat((res.data ?? []) as unknown as Raw[]);
+    }
+    return rows;
   };
 
+  const countSearch = async (): Promise<Count | null> => {
+    const ids = await base("id").limit(SEARCH_COUNT_CAP);
+    if (ids.error) return null;
+    if (ids.data.length < SEARCH_COUNT_CAP) return { total: ids.data.length, capped: false, few: true };
+    const beyond = await base("id").range(FEW_MATCHES, FEW_MATCHES); // is there a 5,001st match?
+    return { total: SEARCH_COUNT_CAP, capped: true, few: !beyond.error && beyond.data.length === 0 };
+  };
   // The exact row count is the expensive part. If the DB hits its statement timeout (e.g. while bulk
   // ingests are writing), fall back to the planner's estimate instead of failing the whole page.
-  const count = async (): Promise<{ n: number | null; exact: boolean }> => {
+  const countAll = async (): Promise<Count | null> => {
     for (const c of ["exact", "planned", "estimated"] as const) {
-      const res = await base(c, true);
-      if (!res.error && res.count != null) return { n: res.count, exact: c === "exact" };
+      const res = await base("id", c);
+      if (!res.error && res.count != null) return { total: res.count, capped: false, few: false };
     }
-    return { n: null, exact: false };
+    return null;
+  };
+  const count = async (): Promise<Count> => {
+    const key = JSON.stringify([search, opts.museum, opts.orientation]);
+    let c = counts.get(key) ?? null;
+    if (!c && (c = await (search ? countSearch() : countAll()))) counts.set(key, c);
+    return c ?? { total: null, capped: false, few: false };
   };
 
+  const steps = before ? planBefore(start, before) : planAfter(start, after);
   let rows: Raw[];
-  let total: number;
-  if (!seed) {
-    const from = (page - 1) * PAGE_SIZE;
-    const to = from + PAGE_SIZE - 1;
-    if (search) {
-      // Count first: how many rows match decides the fastest way to read them.
-      const c = await count();
-      rows = c.exact && c.n! <= from ? [] : await range(from, to, isFewMatches(c));
-      total = fixTotal(c.n, from, rows.length, PAGE_SIZE);
-    } else {
-      const [r, c] = await Promise.all([range(from, to), count()]);
-      rows = r;
-      total = fixTotal(c.n, from, rows.length, PAGE_SIZE);
-    }
+  let c: Count;
+  if (search) {
+    c = await count(); // first, because it decides the fastest way to read the rows
+    rows = c.total === 0 ? [] : await read(steps, c.few);
   } else {
-    // Shuffle: rotate the stable id order by a seeded offset (wrapping around), then shuffle each page.
-    // Every page of one seed stays consistent, and a new seed gives a different order.
-    const c = await count();
-    if (c.n == null) throw new Error("could not count artworks");
-    total = c.n;
-    const offset = total ? Math.floor(rng(seed)() * total) : 0;
-    const parts = shuffleRanges(total, offset, page, PAGE_SIZE);
-    rows = [];
-    for (const [from, to] of parts) rows = rows.concat(await range(from, to, !!search && isFewMatches(c)));
+    [rows, c] = await Promise.all([read(steps, false), count()]);
+  }
+  const hasMore = !!before || rows.length > PAGE_SIZE;
+  rows = rows.slice(0, PAGE_SIZE);
+  if (before) rows.reverse();
+  // Cursors come from the id order, before the per-page shuffle.
+  const firstId = rows[0]?.id ?? null;
+  const lastId = rows.at(-1)?.id ?? null;
+
+  if (seed) {
     const rand = rng(seed + page);
     for (let i = rows.length - 1; i > 0; i--) {
       const j = Math.floor(rand() * (i + 1));
       [rows[i], rows[j]] = [rows[j], rows[i]];
     }
   }
-  return { artworks: rows.map(hydrate), total, page };
+  const total = fixTotal(c.total, (page - 1) * PAGE_SIZE, rows.length, hasMore);
+  return { artworks: rows.map(hydrate), total, capped: c.capped && hasMore, page, hasMore, firstId, lastId };
 }
 
 export async function getArtwork(id: string): Promise<Artwork | null> {
