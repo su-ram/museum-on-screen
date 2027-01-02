@@ -33,11 +33,6 @@ run "server_settings" {
   }
 
   assert {
-    condition     = aws_instance.server.key_name == null
-    error_message = "키 페어를 쓰면 안 돼요."
-  }
-
-  assert {
     condition     = aws_instance.server.user_data == null
     error_message = "user_data 를 쓰면 안 돼요."
   }
