@@ -1,5 +1,5 @@
 import sharp from "sharp";
-import { fetchLimited, limitsFor, MuseumFetchError, readLimited } from "./museumFetch";
+import { limitsFor, MuseumFetchError, openMuseumFile, readLimited } from "./museumFetch";
 import { DEVICES, FIT_BACKGROUND, JPEG_QUALITY, requiredScale, type DeviceType, type FitMode } from "./devices";
 
 const MAX_PIXELS = 400_000_000;
@@ -21,17 +21,16 @@ async function download(url: string, museum?: string): Promise<Buffer> {
   const UA = "museum-on-screen/0.1";
   const limits = limitsFor(museum);
   try {
-    const h = await fetchLimited(url, { headers: { "User-Agent": UA, "AIC-User-Agent": UA } }, limits);
-    const res = h.res;
-    if (res.status === 403) { h.cancel(); throw new RenderError(502, "이 미술관 서버가 월페이퍼 생성을 위한 서버 요청을 막고 있어요. '원본' 다운로드를 이용해 주세요."); }
-    if (!res.ok) { h.cancel(); throw new RenderError(502, `미술관 서버에서 원본을 가져오지 못했어요 (HTTP ${res.status}). 잠시 후 다시 시도해 주세요.`); }
-    return await readLimited(res, limits, h);
+    const file = await openMuseumFile(url, { headers: { "User-Agent": UA, "AIC-User-Agent": UA } }, limits);
+    const { status, ok } = file.res;
+    if (!ok) file.cancel();
+    if (status === 403) throw new RenderError(502, "이 미술관 서버가 월페이퍼 생성을 위한 서버 요청을 막고 있어요. '원본' 다운로드를 이용해 주세요.");
+    if (!ok) throw new RenderError(502, `미술관 서버에서 원본을 가져오지 못했어요 (HTTP ${status}). 잠시 후 다시 시도해 주세요.`);
+    return await readLimited(file, limits);
   } catch (e) {
-    if (e instanceof MuseumFetchError) {
-      throw new RenderError(e.kind === "too_large" ? 413 : e.kind === "timeout" ? 504 : 502,
-        e.kind === "too_large" ? "원본 파일이 너무 커서 월페이퍼를 만들 수 없어요. '원본' 다운로드를 이용해 주세요." : e.message);
-    }
-    throw e;
+    if (!(e instanceof MuseumFetchError)) throw e;
+    if (e.kind === "too_large") throw new RenderError(413, "원본 파일이 너무 커서 월페이퍼를 만들 수 없어요. '원본' 다운로드를 이용해 주세요.");
+    throw new RenderError(e.kind === "timeout" ? 504 : 502, e.message);
   }
 }
 

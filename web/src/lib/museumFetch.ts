@@ -1,17 +1,26 @@
 /** Per-museum download limits and a fetch that always finishes (or fails with a visitor-friendly reason). */
 
-export type Limits = { headersMs: number; totalMs: number; maxBytes: number };
-
-const DEFAULT_LIMITS: Limits = { headersMs: 10_000, totalMs: 40_000, maxBytes: 150 * 1024 * 1024 };
-
-/** Museums that are known to be slower get more room. Unknown museums use the default. */
-export const MUSEUM_LIMITS: Record<string, Partial<Limits>> = {
-  rijks: { headersMs: 15_000, totalMs: 50_000 },
-  nga: { headersMs: 15_000, totalMs: 50_000 },
+export type Limits = {
+  /** Until the museum answers at all. Some museums build the full-size image on request, so this is generous. */
+  headersMs: number;
+  /** Longest pause while the file is arriving. */
+  idleMs: number;
+  /** Whole download, when the server has to hold the file to make a wallpaper. */
+  totalMs: number;
+  maxBytes: number;
 };
 
-export function limitsFor(museum: string | undefined, override: Partial<Limits> = {}): Limits {
-  return { ...DEFAULT_LIMITS, ...(museum ? MUSEUM_LIMITS[museum] : {}), ...override };
+const DEFAULT_LIMITS: Limits = { headersMs: 30_000, idleMs: 20_000, totalMs: 60_000, maxBytes: 150 * 1024 * 1024 };
+
+/** Museums that serve very large originals get more room. Unknown museums use the default. */
+export const MUSEUM_LIMITS: Record<string, Partial<Limits>> = {
+  rijks: { totalMs: 90_000 },
+  nga: { totalMs: 90_000 },
+  smk: { totalMs: 90_000 },
+};
+
+export function limitsFor(museum: string | undefined): Limits {
+  return { ...DEFAULT_LIMITS, ...(museum ? MUSEUM_LIMITS[museum] : {}) };
 }
 
 export type FetchFailure = "timeout" | "unreachable" | "too_large";
@@ -29,71 +38,60 @@ export const MESSAGES: Record<FetchFailure, string> = {
 
 const fail = (kind: FetchFailure) => new MuseumFetchError(kind, MESSAGES[kind]);
 
-/**
- * fetch() whose response headers must arrive within headersMs. The returned `signal` aborts at totalMs
- * (covers the body too), so callers must read the body with it still armed; call `done()` when finished.
- */
-export async function fetchLimited(url: string, init: RequestInit, limits: Limits) {
-  const ctrl = new AbortController();
-  let timedOut = false;
-  const timer = (ms: number) => setTimeout(() => { timedOut = true; ctrl.abort(); }, ms);
-  const total = timer(limits.totalMs);
-  const head = timer(limits.headersMs);
-  try {
-    const res = await fetch(url, { ...init, signal: ctrl.signal });
-    clearTimeout(head);
-    return {
-      res,
-      done: () => clearTimeout(total),
-      cancel: () => { clearTimeout(total); ctrl.abort(); },
-      timedOut: () => timedOut,
-    };
-  } catch {
-    clearTimeout(head);
-    clearTimeout(total);
-    throw fail(timedOut ? "timeout" : "unreachable");
-  }
+/** An open museum response. `within` runs one step and aborts the download when that step takes too long. */
+export interface MuseumDownload {
+  res: Response;
+  within<T>(ms: number, step: () => Promise<T>): Promise<T>;
+  cancel(): void;
 }
 
-/** Reads a whole body with the total deadline and a byte cap enforced while streaming. */
-export async function readLimited(
-  res: Response, limits: Limits, handle: { done: () => void; cancel: () => void; timedOut: () => boolean },
-): Promise<Buffer> {
-  const len = Number(res.headers.get("content-length") ?? 0);
-  if (len > limits.maxBytes) { handle.cancel(); throw fail("too_large"); }
+/** fetch() that gives up when the response headers don't arrive within headersMs. */
+export async function openMuseumFile(url: string, init: RequestInit, limits: Limits): Promise<MuseumDownload> {
+  const ctrl = new AbortController();
+  const within = async <T>(ms: number, step: () => Promise<T>): Promise<T> => {
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, ms);
+    try {
+      return await step();
+    } catch {
+      throw fail(timedOut ? "timeout" : "unreachable");
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const res = await within(limits.headersMs, () => fetch(url, { ...init, signal: ctrl.signal }));
+  return { res, within, cancel: () => ctrl.abort() };
+}
+
+/** Reads the whole body into memory, with the total and idle deadlines and the byte cap enforced on the way. */
+export async function readLimited(file: MuseumDownload, limits: Limits): Promise<Buffer> {
+  const tooLarge = () => { file.cancel(); return fail("too_large"); };
+  if (Number(file.res.headers.get("content-length") ?? 0) > limits.maxBytes) throw tooLarge();
+  const reader = file.res.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
   const chunks: Uint8Array[] = [];
   let size = 0;
-  try {
-    const reader = res.body?.getReader();
-    if (!reader) return Buffer.alloc(0);
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.length;
-      if (size > limits.maxBytes) { handle.cancel(); throw fail("too_large"); }
-      chunks.push(value);
-    }
-  } catch (e) {
-    if (e instanceof MuseumFetchError) throw e;
-    throw fail(handle.timedOut() ? "timeout" : "unreachable");
+  const end = Date.now() + limits.totalMs;
+  for (;;) {
+    const { done, value } = await file.within(Math.max(0, Math.min(limits.idleMs, end - Date.now())), () => reader.read());
+    if (done) return Buffer.concat(chunks);
+    size += value.length;
+    if (size > limits.maxBytes) throw tooLarge(); // content-length can be missing or wrong
+    chunks.push(value);
   }
-  handle.done();
-  return Buffer.concat(chunks);
 }
 
 /**
- * Wraps a streaming body so that it errors out at the deadline instead of hanging forever.
- * The deadline is already armed inside fetchLimited; this only clears it on normal completion.
+ * Passes the body on to the visitor and errors out when the museum stops sending. Only the wait for the
+ * museum is timed, so a large file on a slow connection can take as long as it needs.
  */
-export function guardStream(body: ReadableStream<Uint8Array>, handle: { done: () => void; cancel: () => void }) {
-  const reader = body.getReader();
+export function streamLimited(file: MuseumDownload, limits: Limits): ReadableStream<Uint8Array> {
+  const reader = file.res.body!.getReader();
   return new ReadableStream<Uint8Array>({
     async pull(c) {
-      try {
-        const { done, value } = await reader.read();
-        if (done) { handle.done(); c.close(); } else c.enqueue(value);
-      } catch (e) { handle.cancel(); c.error(e); }
+      const { done, value } = await file.within(limits.idleMs, () => reader.read());
+      if (done) c.close(); else c.enqueue(value);
     },
-    cancel() { handle.cancel(); return reader.cancel().catch(() => {}); },
+    cancel() { file.cancel(); },
   });
 }

@@ -2,75 +2,76 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { fetchLimited, limitsFor, MuseumFetchError, readLimited, guardStream } from "../src/lib/museumFetch.ts";
+import { limitsFor, MuseumFetchError, openMuseumFile, readLimited, streamLimited } from "../src/lib/museumFetch.ts";
 
-const small = { headersMs: 300, totalMs: 800, maxBytes: 1024 };
+const small = { headersMs: 200, idleMs: 200, totalMs: 500, maxBytes: 1024 };
 
-async function serve(handler: http.RequestListener) {
+/** Runs `use` against a fake museum server and returns how long it took. */
+async function withServer(handler: http.RequestListener, use: (url: string) => Promise<void>) {
   const server = http.createServer(handler);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-  return { url, close: () => { server.closeAllConnections(); server.close(); } };
-}
-
-async function get(url: string) {
-  const h = await fetchLimited(url, {}, small);
-  return readLimited(h.res, small, h);
-}
-
-test("per-museum limits override defaults", () => {
-  assert.ok(limitsFor("rijks").totalMs > limitsFor("met").totalMs);
-  assert.equal(limitsFor("unknown").maxBytes, limitsFor(undefined).maxBytes);
-});
-
-test("slow server (no response) times out in time", async () => {
-  const s = await serve(() => {});
   const t = Date.now();
-  await assert.rejects(get(s.url), (e: MuseumFetchError) => e.kind === "timeout" && /느려서/.test(e.message));
-  assert.ok(Date.now() - t < 1000);
-  s.close();
-});
+  try {
+    await use(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+    return Date.now() - t;
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+const read = async (url: string) => readLimited(await openMuseumFile(url, {}, small), small);
+const failsWith = (kind: string) => (e: unknown) => e instanceof MuseumFetchError && e.kind === kind;
+const drip = (times: number, everyMs: number): http.RequestListener => (_, res) => {
+  let n = 0;
+  const t = setInterval(() => { res.write("x"); if (++n === times) { clearInterval(t); res.end(); } }, everyMs);
+};
 
-test("stalling server (headers then hang) times out in time", async () => {
-  const s = await serve((_, res) => { res.writeHead(200); res.write("abc"); });
-  const t = Date.now();
-  await assert.rejects(get(s.url), (e: MuseumFetchError) => e.kind === "timeout");
-  assert.ok(Date.now() - t < 1500);
-  s.close();
+test("museums with very large originals get more time", () => {
+  assert.ok(limitsFor("nga").totalMs > limitsFor("met").totalMs);
+  assert.deepEqual(limitsFor("unknown"), limitsFor(undefined));
 });
-
-test("dropped connection is reported as unreachable", async () => {
-  const s = await serve((req) => req.socket.destroy());
-  await assert.rejects(get(s.url), (e: MuseumFetchError) => e.kind === "unreachable" && /연결하지 못했어요/.test(e.message));
-  s.close();
+test("a server that never answers times out", async () => {
+  const ms = await withServer(() => {}, (url) => assert.rejects(read(url), failsWith("timeout")));
+  assert.ok(ms < 1000);
 });
-
-test("connection refused is reported as unreachable", async () => {
-  const s = await serve(() => {});
-  s.close();
-  await assert.rejects(get(s.url), (e: MuseumFetchError) => e.kind === "unreachable");
+test("a server that stops halfway times out", async () => {
+  const ms = await withServer((_, res) => { res.write("abc"); }, (url) => assert.rejects(read(url), failsWith("timeout")));
+  assert.ok(ms < 1000);
 });
-
-test("huge file is rejected by content-length and while streaming", async () => {
-  const a = await serve((_, res) => { res.writeHead(200, { "Content-Length": "99999999" }); res.end(); });
-  await assert.rejects(get(a.url), (e: MuseumFetchError) => e.kind === "too_large");
-  a.close();
-  const b = await serve((_, res) => { res.writeHead(200); res.write(Buffer.alloc(4096)); res.write(Buffer.alloc(4096)); });
-  await assert.rejects(get(b.url), (e: MuseumFetchError) => e.kind === "too_large");
-  b.close();
+test("a server that keeps trickling is stopped at the total limit when making a wallpaper", async () => {
+  const ms = await withServer(drip(100, 50), (url) => assert.rejects(read(url), failsWith("timeout")));
+  assert.ok(ms >= 450 && ms < 1500);
 });
-
-test("normal file succeeds", async () => {
-  const s = await serve((_, res) => res.end("hello"));
-  assert.equal((await get(s.url)).toString(), "hello");
-  s.close();
+test("a dropped connection is reported as unreachable", async () => {
+  await withServer((req) => req.socket.destroy(), (url) => assert.rejects(read(url), failsWith("unreachable")));
+  await withServer((_, res) => { res.write("abc", () => res.destroy()); }, (url) => assert.rejects(read(url), failsWith("unreachable")));
 });
-
-test("guardStream errors out when the body stalls", async () => {
-  const s = await serve((_, res) => { res.writeHead(200); res.write("abc"); });
-  const h = await fetchLimited(s.url, {}, small);
-  const reader = guardStream(h.res.body!, h).getReader();
-  await reader.read();
-  await assert.rejects(reader.read());
-  s.close();
+test("a huge file is refused by its header, and while reading when the header is missing", async () => {
+  await withServer((_, res) => { res.writeHead(200, { "Content-Length": "99999999" }); res.write("x"); },
+    (url) => assert.rejects(read(url), failsWith("too_large")));
+  await withServer((_, res) => { res.write(Buffer.alloc(4096)); }, (url) => assert.rejects(read(url), failsWith("too_large")));
+});
+test("a normal file is read whole", async () => {
+  await withServer((_, res) => res.end("hello"), async (url) => assert.equal((await read(url)).toString(), "hello"));
+});
+test("an original keeps streaming past the total and size limits as long as the museum sends", async () => {
+  await withServer(drip(15, 50), async (url) => {
+    const body = streamLimited(await openMuseumFile(url, {}, small), { ...small, maxBytes: 1 });
+    assert.equal((await new Response(body).text()).length, 15); // 750ms > totalMs
+  });
+});
+test("a slow visitor doesn't count against the museum", async () => {
+  await withServer((_, res) => { res.write("a"); setTimeout(() => res.end("b"), 50); }, async (url) => {
+    const r = streamLimited(await openMuseumFile(url, {}, small), small).getReader();
+    await r.read();
+    await new Promise((ok) => setTimeout(ok, 400)); // longer than idleMs
+    assert.equal(Buffer.from((await r.read()).value!).toString(), "b");
+  });
+});
+test("an original that stops halfway errors out instead of hanging", async () => {
+  await withServer((_, res) => { res.write("abc"); }, async (url) => {
+    const r = streamLimited(await openMuseumFile(url, {}, small), small).getReader();
+    await r.read();
+    await assert.rejects(r.read(), failsWith("timeout"));
+  });
 });
