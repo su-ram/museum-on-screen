@@ -1,0 +1,26 @@
+name: e2e crop (temporary)
+on:
+  push:
+    branches: [claude/drag-crop-e2e-pr]
+permissions:
+  contents: write
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: web } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - run: npm ci
+      - run: npm run build
+      - run: npm i --no-save playwright-core@1.63.0
+      - run: node e2e/run.mjs
+      - if: always()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cd e2e/out && rm -rf .git && for f in *real-met*.jpg *real-cleveland*.jpg; do [ -e "$f" ] && mv "$f" "$(echo $f | cut -d_ -f1).jpeg"; done; rm -f *.jpg
+          git init -q -b shots && git add -A && git -c user.name=ci -c user.email=ci@example.com commit -qm shots
+          git push -qf "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" shots:claude/drag-crop-e2e-shots
