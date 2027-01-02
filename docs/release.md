@@ -6,6 +6,14 @@
 작업 브랜치 ──PR──▶ release ──매일 아침 배포 PR──▶ master ──자동──▶ Fly.io
 ```
 
+## 처음 한 번
+
+이 앱만 배포할 수 있는 토큰을 만들어 저장소 비밀 값으로 바로 넣습니다. 토큰은 화면이나 파일에 남지 않습니다.
+
+```bash
+fly tokens create deploy -a museum-on-screen | gh secret set FLY_API_TOKEN -R su-ram/museum-on-screen
+```
+
 ## 평소
 
 1. PR은 `release`로 보냅니다. `agent` 라벨로 만든 PR도 `release`로 갑니다.
@@ -15,6 +23,7 @@
 - 기본 브랜치는 `master` 그대로입니다. 예약 실행과 이슈 라벨은 기본 브랜치의 워크플로로 돌기 때문입니다.
 - PR에 `Closes #번호`를 적으면 `release`에 병합할 때가 아니라 배포 PR을 병합할 때 이슈가 닫힙니다.
 - 예약은 7시 50분입니다. 정각에는 깃헙이 붐벼 늦거나 빠질 수 있어서이고, 그래도 늦을 수 있습니다. 바로 만들려면 `gh workflow run release-pr.yml -R su-ram/museum-on-screen`을 실행합니다.
+- 배포만 다시 하려면 Actions 탭의 `Fly Deploy`에서 **Run workflow**를 누릅니다. 지금 `master`이 배포됩니다.
 - 배포는 한 번에 하나씩 돌고, 실패하면 병합한 PR에 댓글이 달립니다.
 - 데이터베이스 변경(`supabase/migrations`)은 배포가 실행하지 않습니다. 들어 있으면 배포 PR에 표시됩니다.
 - 공개 저장소에서 60일 동안 활동이 없으면 깃헙이 예약 실행을 끕니다. Actions 탭에서 다시 켤 수 있습니다.

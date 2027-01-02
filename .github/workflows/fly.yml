@@ -1,9 +1,10 @@
-# master 에 병합되면 운영 서버에 배포한다.
-# master 푸시에서만 실행되므로 PR 단계에서는, 포크에서 온 PR도, 배포 토큰에 닿을 수 없다.
+# master 에 병합되면 지금 master 전체를 운영 서버에 배포한다.
+# master 에서만 실행되므로 PR 단계에서는, 포크에서 온 PR도, 배포 토큰에 닿을 수 없다.
 name: Fly Deploy
 on:
   push:
     branches: [master]
+  workflow_dispatch: # Run workflow 단추. 지금 master 을 배포한다
 permissions: {}
 concurrency:
   group: deploy-production
@@ -12,9 +13,10 @@ concurrency:
 jobs:
   # 테스트를 통과한 커밋만 배포한다.
   test:
+    if: github.ref == 'refs/heads/master'
     permissions:
       contents: read
-      statuses: write # test.yml 이 선언한 권한. 여기서는 쓰이지 않는다
+      statuses: write # test.yml 이 결과를 남길 때 쓴다
     uses: ./.github/workflows/test.yml
 
   deploy:
@@ -31,6 +33,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Deploy token is set
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          [ -n "$FLY_API_TOKEN" ] || { echo "::error::배포 토큰이 없어 아무것도 배포하지 않았습니다. docs/release.md 의 '처음 한 번'을 따라 저장소 비밀 값 FLY_API_TOKEN 을 넣고 다시 실행해 주세요."; exit 1; }
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
       - run: flyctl deploy --remote-only
         working-directory: web # Dockerfile, fly.toml 이 여기 있다
