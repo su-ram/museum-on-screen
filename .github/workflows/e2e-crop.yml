@@ -3,7 +3,7 @@ on:
   push:
     branches: [claude/drag-crop-e2e]
 permissions:
-  contents: read
+  contents: write
 jobs:
   e2e:
     runs-on: ubuntu-latest
@@ -21,5 +21,8 @@ jobs:
       - run: npm i --no-save playwright-core@1.63.0
       - run: node e2e/run.mjs
       - if: always()
-        uses: actions/upload-artifact@v4
-        with: { name: shots, path: web/e2e/out }
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cd e2e/out && rm -rf .git && for f in *real-met*.jpg *real-cleveland*.jpg; do [ -e "$f" ] && mv "$f" "$(echo $f | cut -d_ -f1).jpeg"; done; rm -f *.jpg
+          git init -q -b shots && git add -A && git -c user.name=ci -c user.email=ci@example.com commit -qm shots
+          git push -qf "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" shots:claude/drag-crop-e2e-shots

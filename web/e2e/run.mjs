@@ -145,7 +145,7 @@ try {
     n = await geo(page); check("area is kept per device", near(n.f.x, kept.f.x, 0.002) && near(n.f.w, kept.f.w, 0.002));
     // keyboard
     await page.getByRole("button", { name: "처음 위치로" }).click(); n = await geo(page); check("reset", near(n.f.w, 1, 0.003));
-    await page.locator("[data-crop-box]").focus();
+    await page.locator("[data-crop-box]").focus(); await page.waitForTimeout(1000); // the page scrolls smoothly to what was clicked or focused
     const sy = await page.evaluate(() => scrollY);
     for (let i = 0; i < 20; i++) await page.keyboard.press("Shift+ArrowLeft"); k = await geo(page); check("Shift+arrow shrinks", near(k.f.w, 0.8, 0.005), String(k.f.w));
     for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowRight"); for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowDown");
