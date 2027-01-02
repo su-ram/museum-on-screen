@@ -1,3 +1,4 @@
+import { retryDelay } from "../http.js";
 import { PRESETS } from "../presets.js";
 
 /** Classification filter for --met-classification (case-insensitive; a "|" or "," separates several). */
@@ -51,24 +52,53 @@ export function bigEnough(size: { width: number; height: number } | null): boole
   return Object.values(PRESETS).some((d) => Math.max(d.width / size.width, d.height / size.height) <= 1);
 }
 
-/** Reads only the start of the image file (HTTP Range) and returns its size. `fetchImpl` is injectable for tests. */
-export async function fetchImageSize(url: string, fetchImpl: typeof fetch = fetch, bytes = 65_536): Promise<{ width: number; height: number } | null> {
-  try {
-    const res = await fetchImpl(url, { headers: { Range: `bytes=0-${bytes - 1}`, "User-Agent": "museum-on-screen/0.1" }, signal: AbortSignal.timeout(30_000) });
-    if (!res.ok) { await res.body?.cancel(); return null; }
-    const reader = res.body?.getReader();
-    if (!reader) return null;
-    const chunks: Uint8Array[] = [];
-    let n = 0;
-    while (n < bytes) { // a server may ignore Range; stop after the first bytes anyway
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value); n += value.length;
-    }
-    await reader.cancel().catch(() => {});
-    const buf = new Uint8Array(n);
-    let o = 0;
-    for (const c of chunks) { buf.set(c, o); o += c.length; }
-    return imageSizeFromHeader(buf);
-  } catch { return null; }
+const FIRST_BYTES = [65_536, 1_048_576]; // photos edited in Photoshop can carry more than 64 KB of metadata before the size
+
+export interface SizeOptions { fetchImpl?: typeof fetch; throttle?: () => Promise<void>; retries?: number; baseDelayMs?: number }
+
+/**
+ * Reads only the start of the image file (HTTP Range) and returns its size; null when the file is gone or has no readable size.
+ * Throws when the server doesn't answer properly (dropped connection, timeout, 429, 5xx) after the retries, so the work can be tried again later.
+ */
+export async function fetchImageSize(url: string, { fetchImpl = fetch, throttle, retries = 3, baseDelayMs = 500 }: SizeOptions = {}): Promise<{ width: number; height: number } | null> {
+  for (const bytes of FIRST_BYTES) {
+    const head = await readStart(url, bytes, { fetchImpl, throttle, retries, baseDelayMs });
+    if (!head) return null;
+    const size = imageSizeFromHeader(head);
+    if (size) return size;
+    if (head.length < bytes) return null; // that was the whole file
+  }
+  return null;
+}
+
+async function readStart(url: string, bytes: number, o: Required<Omit<SizeOptions, "throttle">> & Pick<SizeOptions, "throttle">): Promise<Uint8Array | null> {
+  for (let attempt = 0; ; attempt++) {
+    await o.throttle?.();
+    let reason: string;
+    let retryAfter: string | null = null;
+    try {
+      const res = await o.fetchImpl(url, { headers: { Range: `bytes=0-${bytes - 1}`, "User-Agent": "museum-on-screen/0.1" }, signal: AbortSignal.timeout(30_000) });
+      if (res.ok) return await firstBytes(res, bytes);
+      await res.body?.cancel();
+      if (res.status !== 429 && res.status < 500) return null;
+      reason = `HTTP ${res.status}`;
+      retryAfter = res.headers.get("retry-after");
+    } catch (e) { reason = (e as Error).message; }
+    if (attempt >= o.retries) throw new Error(`image size: ${reason} for ${url} (${attempt + 1} tries)`);
+    await new Promise((r) => setTimeout(r, retryDelay(attempt, retryAfter, o.baseDelayMs)));
+  }
+}
+
+/** A server may ignore Range and send the whole file; stop after the first bytes anyway. */
+async function firstBytes(res: Response, bytes: number): Promise<Uint8Array> {
+  const reader = res.body!.getReader();
+  const chunks: Uint8Array[] = [];
+  let n = 0;
+  while (n < bytes) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); n += value.length;
+  }
+  await reader.cancel().catch(() => {});
+  return new Uint8Array(Buffer.concat(chunks));
 }

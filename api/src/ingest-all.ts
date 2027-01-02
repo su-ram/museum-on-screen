@@ -9,6 +9,7 @@
  *   npm run ingest:all -- --museum met --state data/ingest-met.json --dry-run   # Met paintings: count only, no DB write
  *   (--budget also counts rows saved by earlier runs in the same state file, so give a new museum its own --state)
  *   npm run ingest:all -- --museum met --met-department 6 --met-classification Paintings,Prints --state data/ingest-met-asia.json --dry-run
+ *   (repeat --met-classification with --retry-failed, or the retried works are kept whatever their kind)
  *   npm run ingest:all -- --museum met --retry-failed   # only the ids in data/ingest-failures.json (met, rijks)
  *   npm run ingest:all -- --museum rijks --rijks-type painting --dry-run --budget 100   # parse only, no DB write
  */
@@ -122,6 +123,8 @@ if (metDept !== "all" && !/^\d+(\|\d+)*$/.test(metDept.replace(/,/g, "|"))) thro
 // --met-classification Paintings,Prints,Calligraphy keeps only works whose `classification` matches (default: all).
 // With it set, the image's width/height are read from the file header and works too small for every device are skipped.
 const metClasses = parseClassifications(flag("met-classification")[0]);
+// Saved progress belongs to one choice of departments and kinds; changing either starts over.
+const metKey = metClasses.length ? `${metDept}:${[...metClasses].sort().join(",")}` : metDept;
 const metStats = { kept: new Map<string, number>(), notPublic: 0, otherClass: 0, noSize: 0, small: 0 };
 // The Met allows 80 req/s; keep request starts >= 15ms apart (~66/s) across all workers.
 const MET_GAP_MS = 15;
@@ -137,7 +140,12 @@ const MET = "https://collectionapi.metmuseum.org/public/collection/v1";
 
 /** Fetches and stores the given objects; the ones the API doesn't give us go to the failure log. */
 async function metObjects(ids: string[]) {
-  const get = (id: string) => getJson<MetObject>(`${MET}/objects/${id}`, { retries: 4, throttle: metThrottle });
+  // The size is read here, not while storing, so an image server that fails for a moment puts the work in the failure log.
+  const get = async (id: string) => {
+    const o = await getJson<MetObject>(`${MET}/objects/${id}`, { retries: 4, throttle: metThrottle });
+    const wanted = metClasses.length && o.isPublicDomain && o.primaryImage && matchesClassification(o.classification, metClasses);
+    return { ...o, size: wanted ? await fetchImageSize(o.primaryImage, { throttle: metThrottle }) : null };
+  };
   await fetchEach(failures, "met", ids, 6, get, async (objs) => {
     const out: Artwork[] = [];
     const candidates = objs.filter((o) => {
@@ -145,14 +153,10 @@ async function metObjects(ids: string[]) {
       if (!matchesClassification(o.classification, metClasses)) { metStats.otherClass++; return false; }
       return true;
     });
-    // Size check only when filtering by kind; the header read uses the same request-rate limit.
-    const sizes = metClasses.length
-      ? await mapLimit(candidates, 6, async (o) => { await metThrottle(); return fetchImageSize(o.primaryImage); })
-      : candidates.map(() => undefined);
-    candidates.forEach((o, i) => {
-      const size = sizes[i];
-      if (metClasses.length && !size) { metStats.noSize++; return; }
-      if (metClasses.length && !bigEnough(size!)) { metStats.small++; return; }
+    for (const o of candidates) {
+      const { size } = o;
+      if (metClasses.length && !size) { metStats.noSize++; continue; }
+      if (metClasses.length && !bigEnough(size)) { metStats.small++; continue; }
       const label = classificationLabel(o.classification);
       metStats.kept.set(label, (metStats.kept.get(label) ?? 0) + 1);
       out.push({
@@ -162,7 +166,7 @@ async function metObjects(ids: string[]) {
         year: o.objectDate || undefined, creditLine: o.creditLine || undefined,
         isPublicDomain: true, sourceMuseum: "The Metropolitan Museum of Art", license: "CC0", sourceUrl: o.objectURL,
       });
-    });
+    }
     await flush(out);
   });
 }
@@ -175,10 +179,10 @@ function metReport() {
 }
 
 async function met() {
-  if (!state.met.ids || state.met.dept !== metDept) {
+  if (!state.met.ids || state.met.dept !== metKey) {
     const q = metDept === "all" ? "" : `?departmentIds=${metDept.split(",").join("|")}`;
     const r = await getJson<{ total: number; objectIDs: number[] | null }>(`${MET}/objects${q}`, { retries: 4, timeoutMs: 120_000, throttle: metThrottle });
-    state.met = { ids: r.objectIDs ?? [], idx: 0, done: false, dept: metDept };
+    state.met = { ids: r.objectIDs ?? [], idx: 0, done: false, dept: metKey };
     save();
     log(`[met] department=${metDept}: ${r.objectIDs?.length ?? 0} candidate ids (not all have public-domain images)`);
   }

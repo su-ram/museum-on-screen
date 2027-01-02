@@ -45,8 +45,29 @@ test("size rule: some device must be makeable without upscaling in fill mode", (
 test("fetchImageSize reads only the start using a fake fetch", async () => {
   let range = "";
   const fake = (async (_u: string, init: RequestInit) => { range = (init.headers as Record<string, string>).Range!; return new Response(jpeg(3000, 2000)); }) as unknown as typeof fetch;
-  assert.deepEqual(await fetchImageSize("https://x/y.jpg", fake), { width: 3000, height: 2000 });
+  assert.deepEqual(await fetchImageSize("https://x/y.jpg", { fetchImpl: fake }), { width: 3000, height: 2000 });
   assert.match(range, /^bytes=0-/);
   const bad = (async () => new Response("no", { status: 404 })) as unknown as typeof fetch;
-  assert.equal(await fetchImageSize("https://x/y.jpg", bad), null);
+  assert.equal(await fetchImageSize("https://x/y.jpg", { fetchImpl: bad }), null);
+});
+
+test("fetchImageSize asks for more when metadata pushes the size past the first 64 KB", async () => {
+  const app = new Uint8Array(4 + 65_533); app.set([0xff, 0xe1, 0xff, 0xff]); // one full-length metadata block
+  const file = new Uint8Array([0xff, 0xd8, ...app, ...app, ...jpeg(4000, 3000).slice(8)]);
+  const asked: string[] = [];
+  const fake = (async (_u: string, init: RequestInit) => {
+    const range = (init.headers as Record<string, string>).Range!;
+    asked.push(range);
+    return new Response(file.slice(0, Number(range.split("-")[1]) + 1), { status: 206 });
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await fetchImageSize("https://x/y.jpg", { fetchImpl: fake }), { width: 4000, height: 3000 });
+  assert.equal(asked.length, 2);
+});
+
+test("fetchImageSize retries a server error, and throws rather than calling the size unknown", async () => {
+  let n = 0;
+  const once = (async () => (n++ ? new Response(jpeg(3000, 2000)) : new Response("busy", { status: 503 }))) as unknown as typeof fetch;
+  assert.deepEqual(await fetchImageSize("https://x/y.jpg", { fetchImpl: once, baseDelayMs: 1 }), { width: 3000, height: 2000 });
+  const down = (async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch;
+  await assert.rejects(fetchImageSize("https://x/y.jpg", { fetchImpl: down, retries: 1, baseDelayMs: 1 }), /fetch failed/);
 });
