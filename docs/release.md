@@ -19,6 +19,7 @@ fly tokens create deploy -a museum-on-screen | gh secret set FLY_API_TOKEN -R su
 1. PR은 `release`로 보냅니다. `agent` 라벨로 만든 PR도 `release`로 갑니다.
 2. 매일 오전 8시 무렵 `release`에 새 변경이 있으면 배포 PR이 올라옵니다. 없으면 올라오지 않고, 이미 열려 있으면 그 PR이 고쳐집니다.
 3. 배포 PR은 **Create a merge commit**으로 병합합니다. 병합하면 `Fly Deploy`가 배포하고 서버가 답하는지 확인합니다.
+4. 새 서버가 켜져 DB까지 닿아야(`/api/health`) 방문자가 새 버전으로 넘어갑니다. 통과하지 못하면 배포가 실패하고 이전 버전이 계속 답합니다.
 
 - 기본 브랜치는 `master` 그대로입니다. 예약 실행과 이슈 라벨은 기본 브랜치의 워크플로로 돌기 때문입니다.
 - PR에 `Closes #번호`를 적으면 `release`에 병합할 때가 아니라 배포 PR을 병합할 때 이슈가 닫힙니다.

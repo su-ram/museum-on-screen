@@ -7,6 +7,22 @@ app = 'museum-on-screen'
 primary_region = 'nrt'
 
 [build]
+
+# 새 서버를 옆에 켜서 아래 상태 확인을 통과해야 방문자를 넘긴다. 통과하지 못하면 이전 서버가 계속 답한다.
+[deploy]
+  strategy = 'bluegreen'
+
+# 맨 위의 checks 는 배포할 때만 쓰이고 평소 방문자 연결에는 영향이 없다.
+# 그래서 DB가 잠깐 끊겨도 사이트 전체가 닫히지 않고, 쉬던 서버도 기다림 없이 바로 답한다.
+[checks.health]
+  type = 'http'
+  port = 3000
+  method = 'get'
+  path = '/api/health'
+  grace_period = '15s'
+  interval = '15s'
+  timeout = '5s'
+
 [http_service]
   internal_port = 3000
   force_https = true
