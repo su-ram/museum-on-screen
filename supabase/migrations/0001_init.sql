@@ -6,7 +6,7 @@ create table public.artworks (
   external_id           text not null,
   title                 text not null,
   artist                text not null default 'Unknown',
-  year                  text,ㅌㅂ
+  year                  text,
   original_url          text not null,
   thumbnail_url         text,
   original_storage_path text,
