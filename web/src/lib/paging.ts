@@ -53,3 +53,44 @@ export function ttlCache<T>(ttlMs: number, now: () => number = Date.now) {
     },
   };
 }
+
+/** Largest shuffle seed the list API accepts (2^31 - 1, also a prime). */
+export const MAX_SEED = 2147483647;
+
+/**
+ * Shuffle seed from a time in ms: an integer in 1..MAX_SEED. Multiplying by a number coprime to the prime MAX_SEED
+ * is one-to-one, so two times less than MAX_SEED ms (about 24 days) apart never give the same seed.
+ */
+export function seedFromTime(ms: number): number {
+  const x = Math.abs(Math.floor(Number.isFinite(ms) ? ms : 0)) % MAX_SEED;
+  return ((x * 48271) % MAX_SEED) + 1;
+}
+
+/** A `shuffle` value from the address, or undefined if it is missing or not an integer in 1..MAX_SEED. */
+export function parseSeed(v: string | undefined | null): number | undefined {
+  if (!v || !/^[1-9]\d{0,9}$/.test(v)) return undefined;
+  const n = Number(v);
+  return n <= MAX_SEED ? n : undefined;
+}
+
+/** Sets `shuffle` in a relative address ("/path?query#hash"); every other condition and the #hash stay. */
+export function withShuffle(url: string, seed: number): string {
+  return editQuery(url, (p) => p.set("shuffle", String(seed)));
+}
+
+/** Removes `shuffle` from a relative address; every other condition and the #hash stay. */
+export function withoutShuffle(url: string): string {
+  return editQuery(url, (p) => p.delete("shuffle"));
+}
+
+function editQuery(url: string, edit: (p: URLSearchParams) => void): string {
+  const h = url.indexOf("#");
+  const hash = h < 0 ? "" : url.slice(h);
+  const rest = h < 0 ? url : url.slice(0, h);
+  const q = rest.indexOf("?");
+  const path = q < 0 ? rest : rest.slice(0, q);
+  const p = new URLSearchParams(q < 0 ? "" : rest.slice(q + 1));
+  edit(p);
+  const s = p.toString();
+  return `${path}${s ? `?${s}` : ""}${hash}`;
+}

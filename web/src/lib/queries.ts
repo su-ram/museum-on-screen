@@ -140,14 +140,16 @@ export async function listArtworks(
     return c ?? { total: null, capped: false, few: false };
   };
 
-  const steps = before ? planBefore(start, before) : planAfter(start, after);
+  const plan = (from: string | null) => (before ? planBefore(from, before) : planAfter(from, after));
   let rows: Raw[];
   let c: Count;
   if (search) {
     c = await count(); // first, because it decides the fastest way to read the rows
-    rows = c.total === 0 ? [] : await read(steps, c.few);
+    // A few matches fit in one page: read them in one go (no start point) and only shuffle inside the page.
+    const single = c.total != null && !c.capped && c.total <= PAGE_SIZE;
+    rows = c.total === 0 ? [] : await read(plan(single ? null : start), c.few);
   } else {
-    [rows, c] = await Promise.all([read(steps, false), count()]);
+    [rows, c] = await Promise.all([read(plan(start), false), count()]);
   }
   const hasMore = !!before || rows.length > PAGE_SIZE;
   rows = rows.slice(0, PAGE_SIZE);
