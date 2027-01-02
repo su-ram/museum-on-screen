@@ -1,8 +1,9 @@
 import sharp from "sharp";
 import { limitsFor, MuseumFetchError, openMuseumFile, readLimited } from "./museumFetch";
-import { DEVICES, FIT_BACKGROUND, JPEG_QUALITY, requiredScale, type DeviceType, type FitMode } from "./devices";
+import { tooSmall, toPixels, type Rect } from "./crop";
+import { cropJpeg, JPEG, MAX_PIXELS, orientedSize } from "./cropImage";
+import { DEVICES, FIT_BACKGROUND, requiredScale, type DeviceType, type FitMode } from "./devices";
 
-const MAX_PIXELS = 400_000_000;
 const CONCURRENCY = 2; // each render holds the whole original in memory; the Fly VM is small
 let active = 0;
 const waiting: (() => void)[] = [];
@@ -34,26 +35,44 @@ async function download(url: string, museum?: string): Promise<Buffer> {
   }
 }
 
+async function readSize(input: Buffer) {
+  const src = await orientedSize(input).catch(() => {
+    throw new RenderError(422, "원본 이미지를 읽을 수 없어요.");
+  });
+  if (!src.width || !src.height) throw new RenderError(422, "원본 이미지 크기를 알 수 없어요.");
+  return src;
+}
+
 /** Renders one Fit/Fill wallpaper JPEG from the museum's original image (never upscales). */
 export async function renderWallpaper(originalUrl: string, device: DeviceType, mode: FitMode, museum?: string): Promise<Buffer> {
   const { width, height } = DEVICES.find((d) => d.type === device)!;
   await acquire();
   try {
     const input = await download(originalUrl, museum);
-    const meta = await sharp(input, { limitInputPixels: MAX_PIXELS }).metadata().catch(() => {
-      throw new RenderError(422, "원본 이미지를 읽을 수 없어요.");
-    });
-    const swap = (meta.orientation ?? 1) >= 5;
-    const src = { width: swap ? meta.height! : meta.width!, height: swap ? meta.width! : meta.height! };
-    if (!src.width || !src.height) throw new RenderError(422, "원본 이미지 크기를 알 수 없어요.");
+    const src = await readSize(input);
     if (requiredScale(src, device, mode) > 1) throw new RenderError(422, "원본 해상도가 부족해서 이 기기용 월페이퍼는 만들 수 없어요.");
 
     const base = sharp(input, { limitInputPixels: MAX_PIXELS }).rotate().toColourspace("srgb");
-    const jpeg = { quality: JPEG_QUALITY, chromaSubsampling: "4:4:4", mozjpeg: false } as const;
     if (mode === "fit") {
-      return await base.resize(width, height, { fit: "contain", background: FIT_BACKGROUND }).jpeg(jpeg).toBuffer();
+      return await base.resize(width, height, { fit: "contain", background: FIT_BACKGROUND }).jpeg(JPEG).toBuffer();
     }
-    return await base.resize(width, height, { fit: "cover", position: "centre" }).jpeg(jpeg).toBuffer();
+    return await base.resize(width, height, { fit: "cover", position: "centre" }).jpeg(JPEG).toBuffer();
+  } finally {
+    release();
+  }
+}
+
+/** Renders the area the visitor chose (#107): at the device's size, or at the original's own pixels without a device. */
+export async function renderCrop(originalUrl: string, rect: Rect, device: DeviceType | null, museum?: string): Promise<Buffer> {
+  const target = DEVICES.find((d) => d.type === device) ?? null;
+  await acquire();
+  try {
+    const input = await download(originalUrl, museum);
+    const src = await readSize(input);
+    if (target && tooSmall(toPixels(rect, src), target)) {
+      throw new RenderError(422, "고른 부분의 해상도가 부족해요. 조금 더 넓게 골라 주세요.");
+    }
+    return await cropJpeg(input, src, rect, target);
   } finally {
     release();
   }
