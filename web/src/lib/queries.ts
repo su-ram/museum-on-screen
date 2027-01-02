@@ -1,5 +1,5 @@
 import { db, wallpaperUrl } from "./supabase";
-import { fixTotal, shuffleRanges } from "./paging";
+import { fixTotal, isUuid, planAfter, planBefore, seedStart, ttlCache, type Step } from "./paging";
 import { HIDDEN_MUSEUMS, ORIENTATIONS, type DeviceType, type FitMode, type Orientation } from "./devices";
 
 export interface Wallpaper {
@@ -55,16 +55,29 @@ function rng(seed: number) {
   };
 }
 
-/** All public-domain artworks in the DB (wallpapers may or may not be pre-generated). Never calls the museum APIs. */
-export async function listArtworks(opts: { q?: string; museum?: string; orientation?: Orientation; page?: number; shuffle?: number } = {}) {
-  const page = Math.max(1, opts.page ?? 1);
+export const SEARCH_COUNT_CAP = 1000;
+const COUNT_TTL_MS = 10 * 60 * 1000;
+const countCache = ttlCache<{ total: number; capped: boolean }>(COUNT_TTL_MS);
+
+/**
+ * All public-domain artworks in the DB (wallpapers may or may not be pre-generated). Never calls the museum APIs.
+ * Paging is keyset-based: `after` = last id of the previous page, `before` = first id of the next page. `page` is
+ * only the displayed number. A shuffle seed picks the start point of a wrapped id order (no counting needed).
+ */
+export async function listArtworks(
+  opts: { q?: string; museum?: string; orientation?: Orientation; page?: number; shuffle?: number; after?: string; before?: string } = {},
+) {
   const q = opts.q?.trim().replace(/[,()%*\\]/g, " ");
   const seed = opts.shuffle && Number.isFinite(opts.shuffle) ? Math.floor(opts.shuffle) : 0;
+  const after = isUuid(opts.after) ? opts.after.toLowerCase() : null;
+  const before = !after && isUuid(opts.before) ? opts.before.toLowerCase() : null;
+  const page = after || before ? Math.max(1, opts.page ?? 1) : 1; // no cursor => first page
+  const start = seed ? seedStart(rng(seed)) : null;
 
-  const base = (count?: "exact" | "planned" | "estimated", head = false) => {
+  const base = (select: string, count?: "exact") => {
     let query = db()
       .from("artworks")
-      .select(head ? "id" : `${COLS}, wallpapers(${WP})`, count ? { count, head } : { head })
+      .select(select, count ? { count, head: true } : undefined)
       .eq("is_public_domain", true)
       .not("museum", "in", `(${HIDDEN_MUSEUMS.join(",")})`);
     if (opts.museum) query = query.eq("museum", opts.museum);
@@ -73,51 +86,72 @@ export async function listArtworks(opts: { q?: string; museum?: string; orientat
     if (q) query = query.or(`title.ilike.%${q}%,artist.ilike.%${q}%`);
     return query;
   };
-  // Random-looking but stable order: ids are random v4 UUIDs, so museums and artists come out mixed
-  // (instead of A–Z by artist, where one name can fill a whole page) and paging stays consistent.
-  // Rows are fetched WITHOUT a count (#16): with count=planned PostgREST answers 416 (PGRST103) whenever
-  // the offset is past the planner's estimate, which broke every page after the first.
-  const range = async (from: number, to: number) => {
-    if (to < from) return [] as Raw[];
-    const res = await base().order("id").range(from, to);
-    if (res.error) throw new Error(res.error.message);
-    return (res.data ?? []) as unknown as Raw[];
-  };
 
-  // The exact row count is the expensive part. If the DB hits its statement timeout (e.g. while bulk
-  // ingests are writing), fall back to the planner's estimate instead of failing the whole page.
-  const count = async (): Promise<number | null> => {
-    for (const c of ["exact", "planned", "estimated"] as const) {
-      const res = await base(c, true);
-      if (!res.error && res.count != null) return res.count;
+  // Stable, random-looking order: ids are random v4 UUIDs. Rows are fetched without a count (#16).
+  const run = async (steps: Step[]) => {
+    let rows: Raw[] = [];
+    for (const s of steps) {
+      const need = PAGE_SIZE - rows.length;
+      if (need <= 0) break;
+      let query = base(`${COLS}, wallpapers(${WP})`);
+      if (s.gt) query = query.gt("id", s.gt);
+      if (s.gte) query = query.gte("id", s.gte);
+      if (s.lt) query = query.lt("id", s.lt);
+      const res = await query.order("id", { ascending: s.asc }).limit(need);
+      if (res.error) throw new Error(res.error.message);
+      rows = rows.concat((res.data ?? []) as unknown as Raw[]);
     }
-    return null;
+    return rows;
   };
 
-  let rows: Raw[];
-  let total: number;
-  if (!seed) {
-    const from = (page - 1) * PAGE_SIZE;
-    const [r, c] = await Promise.all([range(from, from + PAGE_SIZE - 1), count()]);
-    rows = r;
-    total = fixTotal(c, from, rows.length, PAGE_SIZE);
-  } else {
-    // Shuffle: rotate the stable id order by a seeded offset (wrapping around), then shuffle each page.
-    // Every page of one seed stays consistent, and a new seed gives a different order.
-    const c = await count();
-    if (c == null) throw new Error("could not count artworks");
-    total = c;
-    const offset = total ? Math.floor(rng(seed)() * total) : 0;
-    const parts = shuffleRanges(total, offset, page, PAGE_SIZE);
-    rows = [];
-    for (const [from, to] of parts) rows = rows.concat(await range(from, to));
+  // Counts are remembered for 10 minutes per filter. Search results are only counted up to 1,000.
+  const count = async (): Promise<{ total: number; capped: boolean } | null> => {
+    const key = JSON.stringify([q ?? "", opts.museum ?? "", opts.orientation ?? ""]);
+    const hit = countCache.get(key);
+    if (hit) return hit;
+    let val: { total: number; capped: boolean } | null = null;
+    if (q) {
+      const res = await base("id").limit(SEARCH_COUNT_CAP + 1);
+      if (!res.error) {
+        const n = (res.data ?? []).length;
+        val = { total: Math.min(n, SEARCH_COUNT_CAP), capped: n > SEARCH_COUNT_CAP };
+      }
+    } else {
+      // If the DB hits its statement timeout, fall back to the planner's estimate instead of failing the page.
+      for (const c of ["exact", "planned", "estimated"] as const) {
+        const res = await base("id", c as "exact");
+        if (!res.error && res.count != null) { val = { total: res.count, capped: false }; break; }
+      }
+    }
+    if (val) countCache.set(key, val);
+    return val;
+  };
+
+  const steps = before ? planBefore(start, before) : planAfter(start, after);
+  const [fetched, c] = await Promise.all([run(steps), count()]);
+  const rows = before ? fetched.reverse() : fetched;
+
+  const from = (page - 1) * PAGE_SIZE;
+  const total = c ? (c.capped ? Math.max(c.total, from + rows.length) : fixTotal(c.total, from, rows.length, PAGE_SIZE)) : fixTotal(null, from, rows.length, PAGE_SIZE);
+  const capped = !!c?.capped;
+  const firstId = rows[0]?.id ?? null; // cursors come from the id order, before the per-page shuffle
+  const lastId = rows[rows.length - 1]?.id ?? null;
+
+  if (seed) {
     const rand = rng(seed + page);
     for (let i = rows.length - 1; i > 0; i--) {
       const j = Math.floor(rand() * (i + 1));
       [rows[i], rows[j]] = [rows[j], rows[i]];
     }
   }
-  return { artworks: rows.map(hydrate), total, page };
+  return {
+    artworks: rows.map(hydrate),
+    total,
+    capped,
+    page,
+    firstId,
+    lastId,
+  };
 }
 
 export async function getArtwork(id: string): Promise<Artwork | null> {

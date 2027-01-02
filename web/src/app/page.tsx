@@ -8,24 +8,27 @@ import { HideTextToggle } from "@/components/HideTextToggle";
 import { OrientationFilter } from "@/components/OrientationFilter";
 import { isOrientation } from "@/lib/devices";
 
-export default async function Home({ searchParams }: { searchParams: Promise<{ q?: string; museum?: string; orientation?: string; page?: string; shuffle?: string }> }) {
+export default async function Home({ searchParams }: { searchParams: Promise<{ q?: string; museum?: string; orientation?: string; page?: string; shuffle?: string; after?: string; before?: string }> }) {
   const sp = await searchParams;
   const page = Number(sp.page) || 1;
   const orientation = isOrientation(sp.orientation) ? sp.orientation : undefined;
   let result: Awaited<ReturnType<typeof listArtworks>> | null = null;
   try {
-    result = await listArtworks({ q: sp.q, museum: sp.museum, orientation, page, shuffle: Number(sp.shuffle) || undefined });
+    result = await listArtworks({ q: sp.q, museum: sp.museum, orientation, page, shuffle: Number(sp.shuffle) || undefined, after: sp.after, before: sp.before });
   } catch (e) {
     console.error(e);
   }
   const pages = result ? Math.ceil(result.total / PAGE_SIZE) : 0;
-  const href = (p: number) => {
+  const cur = result?.page ?? 1;
+  const href = (p: number, cursor?: { after?: string | null; before?: string | null }) => {
     const n = new URLSearchParams();
     if (sp.q) n.set("q", sp.q);
     if (sp.museum) n.set("museum", sp.museum);
     if (orientation) n.set("orientation", orientation);
     if (sp.shuffle) n.set("shuffle", sp.shuffle);
     if (p > 1) n.set("page", String(p));
+    if (p > 1 && cursor?.after) n.set("after", cursor.after);
+    if (p > 1 && cursor?.before) n.set("before", cursor.before);
     return `/?${n.toString()}#gallery`;
   };
 
@@ -40,7 +43,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
               <OrientationFilter />
               <HideTextToggle />
             </div>
-            <span>{result.total.toLocaleString()}점</span>
+            <span>{result.total.toLocaleString()}점{result.capped ? " 이상" : ""}</span>
           </div>
         )}
 
@@ -59,9 +62,9 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
 
         {pages > 1 && (
           <nav className="mt-14 flex items-center justify-center gap-3 text-sm font-medium">
-            {page > 1 && <Link href={href(page - 1)} className="rounded-none border border-line px-3.5 py-2 text-sm hover:border-ink">← 이전</Link>}
-            <span className="text-muted">{page} / {pages}</span>
-            {page < pages && <Link href={href(page + 1)} className="rounded-none border border-line px-3.5 py-2 text-sm hover:border-ink">다음 →</Link>}
+            {cur > 1 && result?.firstId && <Link href={href(cur - 1, { before: result.firstId })} className="rounded-none border border-line px-3.5 py-2 text-sm hover:border-ink">← 이전</Link>}
+            <span className="text-muted">{cur} / {pages}</span>
+            {cur < pages && result?.lastId && <Link href={href(cur + 1, { after: result.lastId })} className="rounded-none border border-line px-3.5 py-2 text-sm hover:border-ink">다음 →</Link>}
           </nav>
         )}
       </section>

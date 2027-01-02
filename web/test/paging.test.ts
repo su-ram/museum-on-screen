@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fixTotal, shuffleRanges } from "../src/lib/paging.ts";
+import { fixTotal, planAfter, planBefore, seedStart, ttlCache, isUuid } from "../src/lib/paging.ts";
 
 test("a full page with an exact count keeps the count", () => {
   assert.equal(fixTotal(250, 100, 100, 100), 250);
@@ -12,9 +12,30 @@ test("an underestimated or missing count still allows the next page (#16)", () =
 test("a short page reveals the exact total", () => {
   assert.equal(fixTotal(9999, 200, 37, 100), 237);
 });
-test("shuffle ranges wrap around the end", () => {
-  assert.deepEqual(shuffleRanges(250, 0, 2, 100), [[100, 199]]);
-  assert.deepEqual(shuffleRanges(250, 200, 1, 100), [[200, 249], [0, 49]]);
-  assert.deepEqual(shuffleRanges(250, 200, 3, 100), [[150, 199]]);
-  assert.deepEqual(shuffleRanges(250, 0, 4, 100), []);
+const A = "40000000-0000-4000-8000-000000000000";
+const C = "80000000-0000-4000-8000-000000000000";
+test("plain order reads after / before the cursor", () => {
+  assert.deepEqual(planAfter(null, null), [{ gt: undefined, asc: true }]);
+  assert.deepEqual(planAfter(null, A), [{ gt: A, asc: true }]);
+  assert.deepEqual(planBefore(null, A), [{ lt: A, asc: false }]);
+});
+test("shuffled order wraps around the start point", () => {
+  assert.deepEqual(planAfter(C, null), [{ gte: C, asc: true }, { lt: C, asc: true }]);
+  assert.deepEqual(planAfter(C, A), [{ gt: A, lt: C, asc: true }]);
+  assert.deepEqual(planBefore(C, A), [{ lt: A, asc: false }, { gte: C, asc: false }]);
+});
+test("seedStart is deterministic and uuid-shaped", () => {
+  const mk = () => { let n = 0; return () => ((n = (n * 7 + 3) % 16) + 0.5) / 16; };
+  const a = seedStart(mk());
+  assert.equal(seedStart(mk()), a);
+  assert.ok(isUuid(a));
+  assert.ok(!isUuid("x"));
+});
+test("ttl cache expires", () => {
+  let t = 0;
+  const c = ttlCache<number>(100, () => t);
+  c.set("k", 1);
+  assert.equal(c.get("k"), 1);
+  t = 100;
+  assert.equal(c.get("k"), undefined);
 });
