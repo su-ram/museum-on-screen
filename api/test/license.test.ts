@@ -1,6 +1,6 @@
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { runCheck, screenLines, allFailed, reportMarkdown, type Report } from "../src/license/check.js";
+import { runCheck, checkAll, screenLines, allFailed, reportMarkdown, type Report, type CheckRun } from "../src/license/check.js";
 import { CHECKERS } from "../src/license/registry.js";
 import { checkPage, fingerprint, rightsSentences, updatedPages, type TermsPage } from "../src/license/terms.js";
 import type { CheckArtwork } from "../src/license/types.js";
@@ -30,7 +30,7 @@ const text = (body: string, status = 200): Canned => ({ body, status });
 const timeout = () => Object.assign(new Error("timed out"), { name: "TimeoutError" });
 const art = (museum: string, external_id: string, extra: Partial<CheckArtwork> = {}): CheckArtwork =>
   ({ id: `${museum}-${external_id}-uuid`, museum, external_id, title: `Title ${external_id}`, artist: "Someone", license: "CC0", source_url: `https://example.org/${external_id}`, ...extra });
-const run = (artworks: CheckArtwork[], env: Record<string, string> = {}, previous?: Report) => runCheck(artworks, { ctx: { env, baseDelayMs: 1 }, previous });
+const run = (artworks: CheckArtwork[], env: Record<string, string> = {}) => runCheck(artworks, { ctx: { env, baseDelayMs: 1 } });
 const counts = (r: Report, m: string) => { const { open, closed, missing, failed } = r.museums[m]!; return { open, closed, missing, failed }; };
 
 // getJson retries with real waits; keep those short for the failing cases below.
@@ -185,16 +185,14 @@ test("suspicious needs more than 50 closed+missing and more than 2%", async () =
   assert.equal((await mk(101, 5000)).suspicious, true);
 });
 
-test("--previous marks what was already reported; the screen has no titles, ids, urls or keys", async () => {
+test("the screen and the markdown: no titles, ids, urls or keys on the screen", async () => {
   fake([["metmuseum", json({ isPublicDomain: false })]]);
   const first = await run([art("met", "111"), art("met", "222", { title: "Secret Title" })], { SMITHSONIAN_API_KEY: "topsecretkey" });
-  assert.deepEqual(first.findings.map((f) => f.new), [true, true]);
-  const again = await run([art("met", "111"), art("met", "333")], {}, first);
-  assert.deepEqual(again.findings.map((f) => [f.external_id, f.new]), [["111", false], ["333", true]]);
+  assert.deepEqual(first.findings.map((f) => f.new), [null, null], "nothing saved: unknown");
   const screen = screenLines(first).join("\n");
   for (const secret of ["111", "222", "Secret Title", "example.org", "topsecretkey", "metmuseum.org"]) assert.ok(!screen.includes(secret), secret);
   const md = reportMarkdown(first);
-  assert.match(md, /^# .*\n\n새로 바뀐 작품 2점/);
+  assert.match(md, /^# .*\n\n닫히거나 사라진 작품 2점/);
   assert.ok(md.includes("Secret Title"));
   assert.ok(Object.keys(CHECKERS).includes("aic"));
 });
