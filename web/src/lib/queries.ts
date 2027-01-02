@@ -75,10 +75,10 @@ export async function listArtworks(
 ) {
   const search = opts.q?.trim() ? searchFilter(opts.q) : undefined;
   const seed = opts.shuffle && Number.isFinite(opts.shuffle) ? Math.floor(opts.shuffle) : 0;
-  const after = isUuid(opts.after) ? opts.after.toLowerCase() : null;
-  const before = !after && isUuid(opts.before) ? opts.before.toLowerCase() : null;
-  const page = after || before ? Math.max(1, Math.floor(opts.page ?? 1)) : 1; // no cursor => first page
-  const start = seed ? seedStart(rng(seed)) : null;
+  let after = isUuid(opts.after) ? opts.after.toLowerCase() : null;
+  let before = !after && isUuid(opts.before) ? opts.before.toLowerCase() : null;
+  let page = after || before ? Math.max(1, Math.floor(opts.page ?? 1)) : 1; // no cursor => first page
+  let start = seed ? seedStart(rng(seed)) : null;
   // Only symbols were typed: nothing can match.
   if (search === null) return { artworks: [], total: 0, capped: false, page: 1, hasMore: false, firstId: null, lastId: null };
 
@@ -140,13 +140,19 @@ export async function listArtworks(
     return c ?? { total: null, capped: false, few: false };
   };
 
-  const steps = before ? planBefore(start, before) : planAfter(start, after);
   let rows: Raw[];
   let c: Count;
   if (search) {
     c = await count(); // first, because it decides the fastest way to read the rows
+    if (c.total != null && !c.capped && c.total <= PAGE_SIZE) {
+      // Everything fits on one page: read it in one go (no start point, no second search) and shuffle inside the page.
+      after = before = start = null;
+      page = 1;
+    }
+    const steps = before ? planBefore(start, before) : planAfter(start, after);
     rows = c.total === 0 ? [] : await read(steps, c.few);
   } else {
+    const steps = before ? planBefore(start, before) : planAfter(start, after);
     [rows, c] = await Promise.all([read(steps, false), count()]);
   }
   const hasMore = !!before || rows.length > PAGE_SIZE;

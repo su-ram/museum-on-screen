@@ -7,14 +7,21 @@ import { listArtworks, PAGE_SIZE } from "@/lib/queries";
 import { HideTextToggle } from "@/components/HideTextToggle";
 import { OrientationFilter } from "@/components/OrientationFilter";
 import { isOrientation } from "@/lib/devices";
+import { GalleryShuffleKeeper } from "@/components/GalleryShuffleKeeper";
+import { parseSeed, seedFromTime } from "@/lib/paging";
 
 export default async function Home({ searchParams }: { searchParams: Promise<{ q?: string; museum?: string; orientation?: string; page?: string; shuffle?: string; after?: string; before?: string }> }) {
   const sp = await searchParams;
   const page = Number(sp.page) || 1;
   const orientation = isOrientation(sp.orientation) ? sp.orientation : undefined;
+  const first = page <= 1;
+  // First page: a fresh seed per open unless the URL has one. Later pages keep the URL's seed (or none: id order).
+  const seed = parseSeed(sp.shuffle) ?? (first ? seedFromTime(Date.now()) : undefined);
+  const after = first ? undefined : sp.after;
+  const before = first ? undefined : sp.before;
   let result: Awaited<ReturnType<typeof listArtworks>> | null = null;
   try {
-    result = await listArtworks({ q: sp.q, museum: sp.museum, orientation, page, shuffle: Number(sp.shuffle) || undefined, after: sp.after, before: sp.before });
+    result = await listArtworks({ q: sp.q, museum: sp.museum, orientation, page, shuffle: seed, after, before });
   } catch (e) {
     console.error(e);
   }
@@ -25,7 +32,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
     if (sp.q) n.set("q", sp.q);
     if (sp.museum) n.set("museum", sp.museum);
     if (orientation) n.set("orientation", orientation);
-    if (sp.shuffle) n.set("shuffle", sp.shuffle);
+    if (seed) n.set("shuffle", String(seed));
     if (p > 1) n.set("page", String(p));
     if (p > 1 && cursor?.after) n.set("after", cursor.after);
     if (p > 1 && cursor?.before) n.set("before", cursor.before);
@@ -34,6 +41,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
 
   return (
     <>
+      <GalleryShuffleKeeper seed={seed} first={first}>
       <section id="gallery" className="mx-auto max-w-[1600px] scroll-mt-20 px-5 pt-5 sm:px-8 sm:pt-6">
         <h1 className="sr-only">Museum on Screen — Bring the museum to your screen. 미술관을 내 화면 속으로.</h1>
         {result && (
@@ -68,6 +76,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
           </nav>
         )}
       </section>
+      </GalleryShuffleKeeper>
     </>
   );
 }

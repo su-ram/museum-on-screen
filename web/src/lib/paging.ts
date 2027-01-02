@@ -53,3 +53,34 @@ export function ttlCache<T>(ttlMs: number, now: () => number = Date.now) {
     },
   };
 }
+
+export const MAX_SEED = 2147483647;
+
+/** A shuffle seed (1..2147483647) from a time in ms. Times 1 ms apart always give different seeds. */
+export function seedFromTime(ms: number): number {
+  const n = Number.isFinite(ms) ? Math.floor(ms) : 0;
+  return (((n % MAX_SEED) + MAX_SEED) % MAX_SEED) + 1;
+}
+
+/** Reads a `shuffle` value from the URL; anything but an integer in 1..2147483647 counts as missing. */
+export function parseSeed(v: string | undefined | null): number | undefined {
+  if (!v || !/^[1-9]\d{0,9}$/.test(v)) return undefined;
+  const n = Number(v);
+  return n <= MAX_SEED ? n : undefined;
+}
+
+/** sessionStorage key: path of the artwork opened from the gallery (lets "← 갤러리" go back). */
+export const GALLERY_FROM_KEY = "gallery-from";
+
+const BASE = "http://local.invalid";
+function editQuery(url: string, edit: (p: URLSearchParams) => void) {
+  const u = new URL(url, BASE);
+  edit(u.searchParams);
+  return u.pathname + u.search + u.hash;
+}
+
+/** `url` (path + query + #hash) with `shuffle` set; everything else stays. */
+export const withShuffle = (url: string, seed: number) => editQuery(url, (p) => p.set("shuffle", String(seed)));
+
+/** `url` (path + query + #hash) without `shuffle`; everything else stays. */
+export const withoutShuffle = (url: string) => editQuery(url, (p) => p.delete("shuffle"));

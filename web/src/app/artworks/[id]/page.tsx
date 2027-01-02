@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import { GalleryBackLink } from "@/components/GalleryBackLink";
 import { notFound } from "next/navigation";
 import { WallpaperPicker } from "@/components/WallpaperPicker";
 import { MUSEUMS } from "@/lib/devices";
@@ -27,7 +27,7 @@ export default async function ArtworkPage({ params }: Props) {
 
   return (
     <div className="mx-auto max-w-[1400px] px-5 py-10 max-lg:pb-24 sm:px-8">
-      <Link href="/#gallery" className="text-sm text-muted hover:text-ink">← 갤러리</Link>
+      <GalleryBackLink className="text-sm text-muted hover:text-ink">← 갤러리</GalleryBackLink>
       <h1 className="mt-6 max-w-4xl text-3xl font-semibold leading-tight tracking-tight sm:text-4xl">{a.title}</h1>
       <p className="mt-3 text-base text-muted">
         {[a.artist, a.year, MUSEUMS[a.museum] ?? a.museum].filter(Boolean).join(" · ")}
