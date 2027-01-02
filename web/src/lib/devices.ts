@@ -14,10 +14,12 @@ export const MODES: { type: FitMode; label: string; hint: string }[] = [
 ];
 
 /**
- * Museums kept in the DB but not shown. The Art Institute of Chicago's image server blocks our
- * requests (403) and its images don't load in visitors' browsers either; remove "aic" here to bring it back.
+ * Museums kept in the DB but not shown; remove an entry here to bring that museum back.
+ * - aic: the Art Institute of Chicago's image server blocks our requests (403) and its images don't load
+ *   in visitors' browsers either.
+ * - smk: SMK's image servers (iip.smk.dk, iip-thumb.smk.dk) time out, seen since 2026-12-31 (#29).
  */
-export const HIDDEN_MUSEUMS = ["aic"];
+export const HIDDEN_MUSEUMS = ["aic", "smk"];
 
 export const MUSEUMS: Record<string, string> = {
   met: "The Met",
