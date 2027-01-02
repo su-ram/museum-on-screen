@@ -1,0 +1,59 @@
+# 매일 아침 release 를 master 로 보내는 배포 PR을 올린다. 병합은 사람이 하고, 병합되면 fly.yml 이 배포한다.
+#  - 예약 실행: 새 변경이 있으면 PR을 만든다. 이미 열려 있으면 그 PR을 고친다.
+#  - master 푸시: release 를 master 에 맞춘다. release 가 없으면 만든다.
+#  - release 푸시: 열려 있는 배포 PR의 변경 목록을 고친다.
+name: Release PR
+on:
+  schedule:
+    # 정각은 깃헙이 붐벼 늦거나 빠질 수 있어 8시 10분 전에 예약한다.
+    - cron: "50 7 * * *"
+      timezone: Asia/Seoul
+  push:
+    branches: [master, release]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # release 를 master 에 맞추기
+      pull-requests: write # 배포 PR 만들기
+      actions: write # 테스트 시작하기
+      checks: read # 테스트 기록 보기
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      MAIN: master
+      SITE: https://museum-on-screen.fly.dev
+      CREATE: ${{ github.event_name != 'push' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Level release, then open or update the release PR
+        run: .github/scripts/release-pr.sh
+
+  notify:
+    needs: release-pr
+    if: always() && contains(fromJSON('["failure", "cancelled"]'), needs.release-pr.result)
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Comment on the latest release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          MAIN: master
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          n=$(gh api "repos/$REPO/pulls?state=all&base=$MAIN&head=$OWNER:release&per_page=1" --jq '.[0].number // empty')
+          [ -n "$n" ] || { echo "알릴 배포 PR이 아직 없습니다."; exit 0; }
+          gh api "repos/$REPO/issues/$n/comments" --silent -f body="🍀 @$OWNER 배포 PR을 준비하지 못했습니다. [실행 기록]($RUN_URL)에서 이유를 볼 수 있습니다."
