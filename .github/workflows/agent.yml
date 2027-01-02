@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: Write issue to a file
         env:
           TITLE: ${{ github.event.issue.title }}
@@ -118,7 +118,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - run: npm ci && npm run typecheck && npm test
         working-directory: web
       - run: npm ci && npm run typecheck && npm test
