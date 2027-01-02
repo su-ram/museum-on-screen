@@ -4,7 +4,7 @@
 #  2. 에이전트 작업에는 읽기 권한만 준다. 푸시, PR, 배포는 뒤의 작업이 나눠서 한다.
 #  3. 에이전트가 .github, Dockerfile, fly.toml 을 고치면 멈춘다.
 #  4. 방문자 요청 폼으로 들어온 이슈는 라벨을 붙여도 실행하지 않는다. 받아들일 요청은 새 이슈로 옮겨 적는다.
-#  5. 운영 배포는 여기서 하지 않는다.
+#  5. PR은 release 로 보낸다. 운영 배포는 여기서 하지 않는다.
 name: Agent
 on:
   issues:
@@ -25,6 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: release
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -69,10 +70,13 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write
     outputs:
       branch: ${{ steps.push.outputs.branch }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: release
       - uses: actions/download-artifact@v4
         with:
           name: agent-change
@@ -84,7 +88,7 @@ jobs:
           NUM: ${{ github.event.issue.number }}
           TITLE: ${{ github.event.issue.title }}
           BRANCH: agent/issue-${{ github.event.issue.number }}-${{ github.run_number }}
-          BASE: ${{ github.event.repository.default_branch }}
+          BASE: release
           PATCH_DIR: ${{ runner.temp }}/agent
         run: |
           git switch -c "$BRANCH"
@@ -99,6 +103,8 @@ jobs:
           { cat "$PATCH_DIR/summary.md"; printf '\n\nCloses #%s\n' "$NUM"; } > "$PATCH_DIR/body.md"
           gh pr create --base "$BASE" --head "$BRANCH" --title "$TITLE" --body-file "$PATCH_DIR/body.md"
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          # 깃헙 토큰이 만든 PR에는 테스트가 저절로 돌지 않아 직접 시작한다.
+          gh workflow run test.yml --ref "$BRANCH"
 
   test:
     needs: pr

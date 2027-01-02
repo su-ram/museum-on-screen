@@ -1,0 +1,46 @@
+# 모든 PR의 모든 커밋에 빌드와 테스트를 돌린다. 비밀 값은 쓰지 않는다.
+# 포크에서 온 PR은 읽기 권한만 받고, 비밀 값은 전달되지 않는다.
+name: Test
+on:
+  pull_request:
+  push:
+    branches: [release]
+  workflow_dispatch: # 깃헙 토큰이 만든 커밋(에이전트 PR, 배포 PR)은 여기로 시작한다
+  workflow_call: # 배포 직전에 한 번 더
+permissions: {}
+
+jobs:
+  # 이 이름(test)을 병합 규칙이 쓴다. 바꾸지 않는다.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: '*/package-lock.json'
+      - run: npm ci && npm run typecheck && npm test && npm run build
+        working-directory: web
+      - run: npm ci && npm run typecheck && npm test
+        working-directory: api
+
+  # workflow_dispatch 로 돈 결과는 PR의 검사로 세지 않는다. 그래서 같은 이름의 커밋 상태로 남긴다.
+  report:
+    needs: test
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Record the result on the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ needs.test.result == 'success' && 'success' || 'failure' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$STATE" -f context=test -f target_url="$RUN_URL" --silent
