@@ -53,3 +53,45 @@ export function ttlCache<T>(ttlMs: number, now: () => number = Date.now) {
     },
   };
 }
+
+/** Largest seed `listParams` accepts (a 31-bit signed integer). */
+export const MAX_SEED = 2147483647;
+
+/** A shuffle seed from a clock reading: an integer in 1..2147483647 that changes with every millisecond. */
+export function seedFromTime(now: number = Date.now()): number {
+  const n = Math.floor(Math.abs(Number.isFinite(now) ? now : 0));
+  return (n % MAX_SEED) + 1;
+}
+
+/** Parses a `shuffle` value from the URL; undefined unless it is an integer in 1..2147483647. */
+export function parseSeed(s: string | null | undefined): number | undefined {
+  if (!s || !/^\d{1,10}$/.test(s)) return undefined;
+  const n = Number(s);
+  return n >= 1 && n <= MAX_SEED ? n : undefined;
+}
+
+function splitUrl(url: string) {
+  const h = url.indexOf("#");
+  const hash = h < 0 ? "" : url.slice(h);
+  const rest = h < 0 ? url : url.slice(0, h);
+  const q = rest.indexOf("?");
+  return { path: q < 0 ? rest : rest.slice(0, q), params: new URLSearchParams(q < 0 ? "" : rest.slice(q + 1)), hash };
+}
+function joinUrl(path: string, params: URLSearchParams, hash: string) {
+  const qs = params.toString();
+  return `${path}${qs ? `?${qs}` : ""}${hash}`;
+}
+
+/** Sets `shuffle` on a relative URL, keeping other parameters and the #hash. */
+export function withShuffle(url: string, seed: number): string {
+  const { path, params, hash } = splitUrl(url);
+  params.set("shuffle", String(seed));
+  return joinUrl(path, params, hash);
+}
+
+/** Removes `shuffle` from a relative URL, keeping other parameters and the #hash. */
+export function withoutShuffle(url: string): string {
+  const { path, params, hash } = splitUrl(url);
+  params.delete("shuffle");
+  return joinUrl(path, params, hash);
+}
