@@ -1,5 +1,6 @@
 import { db, wallpaperUrl } from "./supabase";
 import { fixTotal, shuffleRanges } from "./paging";
+import { isFewMatches, searchFilter } from "./search";
 import { HIDDEN_MUSEUMS, ORIENTATIONS, type DeviceType, type FitMode, type Orientation } from "./devices";
 
 export interface Wallpaper {
@@ -58,7 +59,8 @@ function rng(seed: number) {
 /** All public-domain artworks in the DB (wallpapers may or may not be pre-generated). Never calls the museum APIs. */
 export async function listArtworks(opts: { q?: string; museum?: string; orientation?: Orientation; page?: number; shuffle?: number } = {}) {
   const page = Math.max(1, opts.page ?? 1);
-  const q = opts.q?.trim().replace(/[,()%*\\]/g, " ");
+  const search = opts.q?.trim() ? searchFilter(opts.q) : undefined;
+  if (search === null) return { artworks: [], total: 0, page }; // only symbols: nothing can match
   const seed = opts.shuffle && Number.isFinite(opts.shuffle) ? Math.floor(opts.shuffle) : 0;
 
   const base = (count?: "exact" | "planned" | "estimated", head = false) => {
@@ -70,47 +72,59 @@ export async function listArtworks(opts: { q?: string; museum?: string; orientat
     if (opts.museum) query = query.eq("museum", opts.museum);
     const o = ORIENTATIONS.find((x) => x.type === opts.orientation);
     if (o) query = query.gte("aspect_ratio", o.min).lte("aspect_ratio", o.max);
-    if (q) query = query.or(`title.ilike.%${q}%,artist.ilike.%${q}%`);
+    if (search) query = query.or(search);
     return query;
   };
   // Random-looking but stable order: ids are random v4 UUIDs, so museums and artists come out mixed
   // (instead of A–Z by artist, where one name can fill a whole page) and paging stays consistent.
   // Rows are fetched WITHOUT a count (#16): with count=planned PostgREST answers 416 (PGRST103) whenever
   // the offset is past the planner's estimate, which broke every page after the first.
-  const range = async (from: number, to: number) => {
+  const range = async (from: number, to: number, fewMatches = false) => {
     if (to < from) return [] as Raw[];
-    const res = await base().order("id").range(from, to);
+    // For a rare word, "order by id limit 100" makes Postgres walk the whole table in id order looking for
+    // matches. focal_point_x has no index and is the same on every row, so putting it first keeps the order
+    // but makes Postgres collect the matches from the search index instead (#24).
+    const query = fewMatches ? base().order("focal_point_x").order("id") : base().order("id");
+    const res = await query.range(from, to);
     if (res.error) throw new Error(res.error.message);
     return (res.data ?? []) as unknown as Raw[];
   };
 
   // The exact row count is the expensive part. If the DB hits its statement timeout (e.g. while bulk
   // ingests are writing), fall back to the planner's estimate instead of failing the whole page.
-  const count = async (): Promise<number | null> => {
+  const count = async (): Promise<{ n: number | null; exact: boolean }> => {
     for (const c of ["exact", "planned", "estimated"] as const) {
       const res = await base(c, true);
-      if (!res.error && res.count != null) return res.count;
+      if (!res.error && res.count != null) return { n: res.count, exact: c === "exact" };
     }
-    return null;
+    return { n: null, exact: false };
   };
 
   let rows: Raw[];
   let total: number;
   if (!seed) {
     const from = (page - 1) * PAGE_SIZE;
-    const [r, c] = await Promise.all([range(from, from + PAGE_SIZE - 1), count()]);
-    rows = r;
-    total = fixTotal(c, from, rows.length, PAGE_SIZE);
+    const to = from + PAGE_SIZE - 1;
+    if (search) {
+      // Count first: how many rows match decides the fastest way to read them.
+      const c = await count();
+      rows = c.exact && c.n! <= from ? [] : await range(from, to, isFewMatches(c));
+      total = fixTotal(c.n, from, rows.length, PAGE_SIZE);
+    } else {
+      const [r, c] = await Promise.all([range(from, to), count()]);
+      rows = r;
+      total = fixTotal(c.n, from, rows.length, PAGE_SIZE);
+    }
   } else {
     // Shuffle: rotate the stable id order by a seeded offset (wrapping around), then shuffle each page.
     // Every page of one seed stays consistent, and a new seed gives a different order.
     const c = await count();
-    if (c == null) throw new Error("could not count artworks");
-    total = c;
+    if (c.n == null) throw new Error("could not count artworks");
+    total = c.n;
     const offset = total ? Math.floor(rng(seed)() * total) : 0;
     const parts = shuffleRanges(total, offset, page, PAGE_SIZE);
     rows = [];
-    for (const [from, to] of parts) rows = rows.concat(await range(from, to));
+    for (const [from, to] of parts) rows = rows.concat(await range(from, to, !!search && isFewMatches(c)));
     const rand = rng(seed + page);
     for (let i = rows.length - 1; i > 0; i--) {
       const j = Math.floor(rand() * (i + 1));
