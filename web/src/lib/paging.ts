@@ -1,10 +1,9 @@
 /** Pure paging helpers for the gallery (kept dependency-free so they can be unit-tested). */
 
-/** Keeps a (possibly estimated or missing) total consistent with the rows actually returned for a page. */
-export function fixTotal(count: number | null, from: number, got: number, pageSize: number) {
-  if (got === 0) return count ?? 0; // past the end (or empty result)
-  if (got < pageSize) return from + got; // last page: the exact total is known
-  return count != null && count >= from + got ? count : from + got + 1; // more rows may follow
+/** Keeps a (possibly estimated, remembered or missing) total consistent with the rows actually returned for a page. */
+export function fixTotal(count: number | null, from: number, got: number, hasMore: boolean) {
+  if (hasMore) return Math.max(count ?? 0, from + got + 1);
+  return got ? from + got : count ?? 0; // on the last page the exact total is known
 }
 
 /** One keyset query: rows with id in (gt|gte, lt) ordered asc/desc, at most the remaining page size. */

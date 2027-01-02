@@ -1,5 +1,6 @@
 import { db, wallpaperUrl } from "./supabase";
 import { fixTotal, isUuid, planAfter, planBefore, seedStart, ttlCache, type Step } from "./paging";
+import { searchFilter } from "./search";
 import { HIDDEN_MUSEUMS, ORIENTATIONS, type DeviceType, type FitMode, type Orientation } from "./devices";
 
 export interface Wallpaper {
@@ -55,9 +56,13 @@ function rng(seed: number) {
   };
 }
 
-export const SEARCH_COUNT_CAP = 1000;
-const COUNT_TTL_MS = 10 * 60 * 1000;
-const countCache = ttlCache<{ total: number; capped: boolean }>(COUNT_TTL_MS);
+/** Searches are only counted this far; beyond it the gallery says "1,000점 이상". Also PostgREST's default row limit. */
+const SEARCH_COUNT_CAP = 1000;
+/** Up to this many matches, reading and sorting all of them beats walking 200,000 rows in id order. */
+const FEW_MATCHES = 5000;
+
+interface Count { total: number | null; capped: boolean; few: boolean }
+const counts = ttlCache<Count>(10 * 60 * 1000);
 
 /**
  * All public-domain artworks in the DB (wallpapers may or may not be pre-generated). Never calls the museum APIs.
@@ -67,36 +72,43 @@ const countCache = ttlCache<{ total: number; capped: boolean }>(COUNT_TTL_MS);
 export async function listArtworks(
   opts: { q?: string; museum?: string; orientation?: Orientation; page?: number; shuffle?: number; after?: string; before?: string } = {},
 ) {
-  const q = opts.q?.trim().replace(/[,()%*\\]/g, " ");
+  const search = opts.q?.trim() ? searchFilter(opts.q) : undefined;
   const seed = opts.shuffle && Number.isFinite(opts.shuffle) ? Math.floor(opts.shuffle) : 0;
   const after = isUuid(opts.after) ? opts.after.toLowerCase() : null;
   const before = !after && isUuid(opts.before) ? opts.before.toLowerCase() : null;
-  const page = after || before ? Math.max(1, opts.page ?? 1) : 1; // no cursor => first page
+  const page = after || before ? Math.max(1, Math.floor(opts.page ?? 1)) : 1; // no cursor => first page
   const start = seed ? seedStart(rng(seed)) : null;
+  // Only symbols were typed: nothing can match.
+  if (search === null) return { artworks: [], total: 0, capped: false, page: 1, hasMore: false, firstId: null, lastId: null };
 
-  const base = (select: string, count?: "exact") => {
+  const base = (columns: string, count?: "exact" | "planned" | "estimated") => {
     let query = db()
       .from("artworks")
-      .select(select, count ? { count, head: true } : undefined)
+      .select(columns, count ? { count, head: true } : undefined)
       .eq("is_public_domain", true)
       .not("museum", "in", `(${HIDDEN_MUSEUMS.join(",")})`);
     if (opts.museum) query = query.eq("museum", opts.museum);
     const o = ORIENTATIONS.find((x) => x.type === opts.orientation);
     if (o) query = query.gte("aspect_ratio", o.min).lte("aspect_ratio", o.max);
-    if (q) query = query.or(`title.ilike.%${q}%,artist.ilike.%${q}%`);
+    if (search) query = query.or(search);
     return query;
   };
 
-  // Stable, random-looking order: ids are random v4 UUIDs. Rows are fetched without a count (#16).
-  const run = async (steps: Step[]) => {
+  // Random-looking but stable order: ids are random v4 UUIDs, so museums and artists come out mixed.
+  // Rows are fetched without a count (#16), one more than shown to know whether another page follows.
+  const read = async (steps: Step[], few: boolean) => {
     let rows: Raw[] = [];
     for (const s of steps) {
-      const need = PAGE_SIZE - rows.length;
+      const need = PAGE_SIZE + 1 - rows.length;
       if (need <= 0) break;
       let query = base(`${COLS}, wallpapers(${WP})`);
       if (s.gt) query = query.gt("id", s.gt);
       if (s.gte) query = query.gte("id", s.gte);
       if (s.lt) query = query.lt("id", s.lt);
+      // For a rare word, "order by id limit 100" makes Postgres walk the whole table in id order looking for
+      // matches. focal_point_x has no index and is the same on every row, so putting it first keeps the order
+      // but makes Postgres collect the matches from the search index instead (#24).
+      if (few) query = query.order("focal_point_x");
       const res = await query.order("id", { ascending: s.asc }).limit(need);
       if (res.error) throw new Error(res.error.message);
       rows = rows.concat((res.data ?? []) as unknown as Raw[]);
@@ -104,38 +116,44 @@ export async function listArtworks(
     return rows;
   };
 
-  // Counts are remembered for 10 minutes per filter. Search results are only counted up to 1,000.
-  const count = async (): Promise<{ total: number; capped: boolean } | null> => {
-    const key = JSON.stringify([q ?? "", opts.museum ?? "", opts.orientation ?? ""]);
-    const hit = countCache.get(key);
-    if (hit) return hit;
-    let val: { total: number; capped: boolean } | null = null;
-    if (q) {
-      const res = await base("id").limit(SEARCH_COUNT_CAP + 1);
-      if (!res.error) {
-        const n = (res.data ?? []).length;
-        val = { total: Math.min(n, SEARCH_COUNT_CAP), capped: n > SEARCH_COUNT_CAP };
-      }
-    } else {
-      // If the DB hits its statement timeout, fall back to the planner's estimate instead of failing the page.
-      for (const c of ["exact", "planned", "estimated"] as const) {
-        const res = await base("id", c as "exact");
-        if (!res.error && res.count != null) { val = { total: res.count, capped: false }; break; }
-      }
+  const countSearch = async (): Promise<Count | null> => {
+    const ids = await base("id").limit(SEARCH_COUNT_CAP);
+    if (ids.error) return null;
+    if (ids.data.length < SEARCH_COUNT_CAP) return { total: ids.data.length, capped: false, few: true };
+    const beyond = await base("id").range(FEW_MATCHES, FEW_MATCHES); // is there a 5,001st match?
+    return { total: SEARCH_COUNT_CAP, capped: true, few: !beyond.error && beyond.data.length === 0 };
+  };
+  // The exact row count is the expensive part. If the DB hits its statement timeout (e.g. while bulk
+  // ingests are writing), fall back to the planner's estimate instead of failing the whole page.
+  const countAll = async (): Promise<Count | null> => {
+    for (const c of ["exact", "planned", "estimated"] as const) {
+      const res = await base("id", c);
+      if (!res.error && res.count != null) return { total: res.count, capped: false, few: false };
     }
-    if (val) countCache.set(key, val);
-    return val;
+    return null;
+  };
+  const count = async (): Promise<Count> => {
+    const key = JSON.stringify([search, opts.museum, opts.orientation]);
+    let c = counts.get(key) ?? null;
+    if (!c && (c = await (search ? countSearch() : countAll()))) counts.set(key, c);
+    return c ?? { total: null, capped: false, few: false };
   };
 
   const steps = before ? planBefore(start, before) : planAfter(start, after);
-  const [fetched, c] = await Promise.all([run(steps), count()]);
-  const rows = before ? fetched.reverse() : fetched;
-
-  const from = (page - 1) * PAGE_SIZE;
-  const total = c ? (c.capped ? Math.max(c.total, from + rows.length) : fixTotal(c.total, from, rows.length, PAGE_SIZE)) : fixTotal(null, from, rows.length, PAGE_SIZE);
-  const capped = !!c?.capped;
-  const firstId = rows[0]?.id ?? null; // cursors come from the id order, before the per-page shuffle
-  const lastId = rows[rows.length - 1]?.id ?? null;
+  let rows: Raw[];
+  let c: Count;
+  if (search) {
+    c = await count(); // first, because it decides the fastest way to read the rows
+    rows = c.total === 0 ? [] : await read(steps, c.few);
+  } else {
+    [rows, c] = await Promise.all([read(steps, false), count()]);
+  }
+  const hasMore = !!before || rows.length > PAGE_SIZE;
+  rows = rows.slice(0, PAGE_SIZE);
+  if (before) rows.reverse();
+  // Cursors come from the id order, before the per-page shuffle.
+  const firstId = rows[0]?.id ?? null;
+  const lastId = rows.at(-1)?.id ?? null;
 
   if (seed) {
     const rand = rng(seed + page);
@@ -144,14 +162,8 @@ export async function listArtworks(
       [rows[i], rows[j]] = [rows[j], rows[i]];
     }
   }
-  return {
-    artworks: rows.map(hydrate),
-    total,
-    capped,
-    page,
-    firstId,
-    lastId,
-  };
+  const total = fixTotal(c.total, (page - 1) * PAGE_SIZE, rows.length, hasMore);
+  return { artworks: rows.map(hydrate), total, capped: c.capped && hasMore, page, hasMore, firstId, lastId };
 }
 
 export async function getArtwork(id: string): Promise<Artwork | null> {

@@ -18,8 +18,8 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
   } catch (e) {
     console.error(e);
   }
-  const pages = result ? Math.ceil(result.total / PAGE_SIZE) : 0;
   const cur = result?.page ?? 1;
+  const pages = result ? Math.ceil(result.total / PAGE_SIZE) : 0;
   const href = (p: number, cursor?: { after?: string | null; before?: string | null }) => {
     const n = new URLSearchParams();
     if (sp.q) n.set("q", sp.q);
@@ -63,8 +63,8 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ q
         {pages > 1 && (
           <nav className="mt-14 flex items-center justify-center gap-3 text-sm font-medium">
             {cur > 1 && result?.firstId && <Link href={href(cur - 1, { before: result.firstId })} className="rounded-none border border-line px-3.5 py-2 text-sm hover:border-ink">← 이전</Link>}
-            <span className="text-muted">{cur} / {pages}</span>
-            {cur < pages && result?.lastId && <Link href={href(cur + 1, { after: result.lastId })} className="rounded-none border border-line px-3.5 py-2 text-sm hover:border-ink">다음 →</Link>}
+            <span className="text-muted">{cur} / {pages}{result?.capped ? "+" : ""}</span>
+            {result?.hasMore && result.lastId && <Link href={href(cur + 1, { after: result.lastId })} className="rounded-none border border-line px-3.5 py-2 text-sm hover:border-ink">다음 →</Link>}
           </nav>
         )}
       </section>
