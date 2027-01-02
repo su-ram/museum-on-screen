@@ -147,7 +147,7 @@ try {
     await page.getByRole("button", { name: "처음 위치로" }).click(); n = await geo(page); check("reset", near(n.f.w, 1, 0.003));
     await page.locator("[role=group][tabindex='0']").focus(); await page.waitForTimeout(1000); // the page scrolls smoothly to what was clicked or focused
     const sy = await page.evaluate(() => scrollY);
-    for (let i = 0; i < 10; i++) await page.keyboard.press("Shift+ArrowLeft"); k = await geo(page); check("Shift+arrow shrinks", near(k.f.w, 0.8, 0.005), String(k.f.w));
+    for (let i = 0; i < 20; i++) await page.keyboard.press("Shift+ArrowLeft"); k = await geo(page); check("Shift+arrow shrinks", near(k.f.w, 0.8, 0.005), String(k.f.w));
     for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowRight"); for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowDown");
     n = await geo(page); check("arrows move", near(n.f.x, k.f.x + 0.05, 0.003) && near(n.f.y, k.f.y + 0.05, 0.003)); check("arrows don't scroll", (await page.evaluate(() => scrollY)) === sy);
     await page.screenshot({ path: `${OUT}/d3-keyboard.png` });
