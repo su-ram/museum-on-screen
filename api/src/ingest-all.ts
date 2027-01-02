@@ -6,6 +6,7 @@
  *   npm run ingest:all -- --budget 150000          # stop after ~150k rows (DB size guard)
  *   npm run ingest:all -- --museum cleveland --museum aic
  *   npm run ingest:all -- --reset                  # forget saved progress
+ *   npm run ingest:all -- --museum met --met-department 11 --dry-run --budget 500   # Met: paintings only, count without saving
  *   npm run ingest:all -- --museum rijks --rijks-type painting --dry-run --budget 100   # parse only, no DB write
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -21,11 +22,11 @@ const budget = Number(flag("budget")[0] ?? 150_000);
 const sources = (flag("museum").length ? flag("museum") : ["cleveland", "aic", "met"]) as MuseumSource[];
 const STATE = flag("state")[0] ?? "data/ingest-state.json";
 
-interface State { smithsonian: { unit: number; start: number; done: boolean }; europeana: { provider: number; cursor: string; done: boolean }; rijks: { next: string | null; done: boolean }; smk: { offset: number; done: boolean }; nga: { done: boolean }; cleveland: { skip: number; done: boolean }; aic: { page: number; done: boolean }; met: { ids: number[] | null; idx: number; done: boolean }; total: number }
+interface State { smithsonian: { unit: number; start: number; done: boolean }; europeana: { provider: number; cursor: string; done: boolean }; rijks: { next: string | null; done: boolean }; smk: { offset: number; done: boolean }; nga: { done: boolean }; cleveland: { skip: number; done: boolean }; aic: { page: number; done: boolean }; met: { ids: number[] | null; idx: number; done: boolean; dept?: string }; total: number }
 const fresh = (): State => ({ smithsonian: { unit: 0, start: 0, done: false }, europeana: { provider: 0, cursor: "*", done: false }, rijks: { next: null, done: false }, smk: { offset: 0, done: false }, nga: { done: false }, cleveland: { skip: 0, done: false }, aic: { page: 1, done: false }, met: { ids: null, idx: 0, done: false }, total: 0 });
 mkdirSync("data", { recursive: true });
 const state: State = argv.includes("--reset") || !existsSync(STATE) ? fresh() : { ...fresh(), ...JSON.parse(readFileSync(STATE, "utf8")) };
-const save = () => writeFileSync(STATE, JSON.stringify(state));
+const save = () => { if (!argv.includes("--dry-run")) writeFileSync(STATE, JSON.stringify(state)); }; // dry-run never touches saved progress
 const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 
 async function flush(list: Artwork[]) {
@@ -103,23 +104,40 @@ async function aic() {
   }
 }
 
-// ---- The Met: ~371k public-domain works; one request per object ----------------------------
+// ---- The Met: ~490k objects in /objects; one request per object ------------------------------
+// Default: department 11 (European Paintings). Use --met-department 11,21 to pick others, or
+// --met-department all for everything (may exceed DB size). Department ids: /public/collection/v1/departments.
 interface MetObject { objectID: number; isPublicDomain: boolean; primaryImage: string; primaryImageSmall: string; title: string; artistDisplayName: string; objectURL: string; objectDate: string; creditLine: string }
+
+const metDept = (flag("met-department")[0] ?? "11").replace(/\s/g, "");
+if (metDept !== "all" && !/^\d+(\|\d+)*$/.test(metDept.replace(/,/g, "|"))) throw new Error(`invalid --met-department: ${metDept}`);
+// The Met allows 80 req/s; keep request starts >= 15ms apart (~66/s) across all workers.
+const MET_GAP_MS = 15;
+let metNext = 0;
+async function metThrottle() {
+  const now = Date.now();
+  const at = Math.max(now, metNext);
+  metNext = at + MET_GAP_MS;
+  if (at > now) await new Promise((r) => setTimeout(r, at - now));
+}
 
 async function met() {
   const BASE = "https://collectionapi.metmuseum.org/public/collection";
-  if (!state.met.ids) {
-    const r = await getJson<{ objectIDs: number[] | null }>(`${BASE}/v1.1/search?hasImages=true&isPublicDomain=true&q=*`, 4);
-    state.met.ids = r.objectIDs ?? [];
+  if (!state.met.ids || state.met.dept !== metDept) {
+    const q = metDept === "all" ? "" : `?departmentIds=${metDept.split(",").join("|")}`;
+    await metThrottle();
+    const r = await getJson<{ total: number; objectIDs: number[] | null }>(`${BASE}/v1/objects${q}`, 4);
+    state.met = { ids: r.objectIDs ?? [], idx: 0, done: false, dept: metDept };
     save();
-    log(`[met] ${state.met.ids.length} candidate ids`);
+    log(`[met] department=${metDept}: ${r.objectIDs?.length ?? 0} candidate ids (not all have public-domain images)`);
   }
-  const ids = state.met.ids;
+  const ids = state.met.ids!;
   const CHUNK = 200;
   while (!state.met.done && !overBudget()) {
     const slice = ids.slice(state.met.idx, state.met.idx + CHUNK);
     if (!slice.length) { state.met.done = true; save(); break; }
     const objs = await mapLimit(slice, 6, async (id) => {
+      await metThrottle();
       try { return await getJson<MetObject>(`${BASE}/v1/objects/${id}`, 4); } catch { return null; }
     });
     const out: Artwork[] = [];
