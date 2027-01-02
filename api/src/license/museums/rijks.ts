@@ -1,5 +1,5 @@
 import { mapLimit } from "../../http.js";
-import { getJson, arr, confirm } from "../common.js";
+import { getJson, arr, confirm, currentGuard } from "../common.js";
 import type { Checker, Verdict } from "../types.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -25,13 +25,14 @@ const CONCURRENCY = 5;
 
 export const rijks: Checker = async (artworks) => {
   const found = new Map<string, Verdict>();
+  const guard = currentGuard();
   const fetchObject = (id: string) => getJson<any>(id, { retries: 2, headers: LD });
   try {
     let url: string | undefined = "https://data.rijksmuseum.nl/search/collection?imageAvailable=true&type=painting";
     while (url) {
       const page: any = await getJson<any>(url, { retries: 3 });
       const ids: string[] = arr(page.orderedItems).map((i: any) => i.id);
-      const objs = await mapLimit(ids, CONCURRENCY, (id) => fetchObject(id).catch(() => null));
+      const objs = await mapLimit(ids, CONCURRENCY, (id) => guard.run(() => fetchObject(id)).catch(() => null));
       for (const o of objs) {
         if (!o) continue;
         const { objNum, verdict } = rijksRights(o);

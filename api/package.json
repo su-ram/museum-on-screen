@@ -2,7 +2,9 @@
   "name": "museum-on-screen-api",
   "version": "0.1.0",
   "private": true,
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "type": "module",
   "scripts": {
     "build": "tsc",
@@ -18,12 +20,14 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.109.0",
+    "pg": "^8.23.1",
     "sharp": "^0.35.5",
     "ws": "^8.22.1"
   }

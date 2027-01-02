@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { HttpError, getJson as rawGetJson, mapLimit, type JsonOptions } from "../http.js";
 import { MuseumError, type CheckArtwork, type CheckContext, type Verdict } from "./types.js";
 
@@ -31,6 +32,48 @@ export function errorKind(e: unknown): string {
   return s ? `HTTP ${s}` : "접속 실패 또는 시간 초과";
 }
 
+/** A run of this many failed lookups in a row means the museum's server is stuck. */
+export const MAX_CONSECUTIVE_FAILURES = 20;
+/** One museum gets this long in total. */
+export const MUSEUM_TIME_LIMIT_MS = 40 * 60_000;
+export const STUCK = "서버가 멈춘 것으로 보임";
+export const TIMED_OUT = "시간 초과";
+
+/** Thrown instead of making a request once the museum was given up on. */
+export class StopError extends MuseumError {}
+
+/**
+ * Keeps one museum's run from dragging on: stops asking after a streak of failed lookups or when the time is up.
+ * `stopped` says why (the first reason wins). 404 is an answer, not a failure.
+ */
+export class Guard {
+  stopped?: string;
+  private streak = 0;
+  constructor(private readonly deadline = Infinity, private readonly maxStreak = Infinity) {}
+  /** Throws `StopError` if no new request should be made. */
+  ensure(): void {
+    if (!this.stopped && Date.now() >= this.deadline) this.stopped = TIMED_OUT;
+    if (this.stopped) throw new StopError(this.stopped);
+  }
+  /** One lookup (retries included) counts once toward the streak. */
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    this.ensure();
+    try {
+      const v = await fn();
+      this.streak = 0;
+      return v;
+    } catch (e) {
+      if (e instanceof MuseumError) throw e;
+      if (statusOf(e) === 404) this.streak = 0;
+      else if (++this.streak >= this.maxStreak) this.stopped ??= STUCK;
+      throw e;
+    }
+  }
+}
+/** The museum being checked; each museum runs in its own async context so they can run side by side. */
+export const guardStore = new AsyncLocalStorage<Guard>();
+export const currentGuard = (): Guard => guardStore.getStore() ?? new Guard();
+
 /** Runs one lookup: 404 is `missing`, any other trouble is `failed` (never closed/missing). */
 export async function lookup(fn: () => Promise<Verdict>): Promise<Verdict> {
   try { return await fn(); }
@@ -47,7 +90,8 @@ export async function confirm(
   const out = new Map<string, Verdict>();
   const rest: CheckArtwork[] = [];
   for (const a of artworks) (listedOpen.has(a.external_id) ? out.set(a.external_id, { status: "open" }) : rest.push(a));
-  const verdicts = await mapLimit(rest, concurrency, (a) => lookup(() => single(a)));
+  const guard = currentGuard();
+  const verdicts = await mapLimit(rest, concurrency, (a) => lookup(() => guard.run(() => single(a))));
   rest.forEach((a, i) => out.set(a.external_id, verdicts[i]!));
   return out;
 }
@@ -56,4 +100,7 @@ let baseDelayMs: number | undefined;
 /** Tests shorten the wait between retries. */
 export const setRetryDelay = (ms: number | undefined) => { baseDelayMs = ms; };
 /** `getJson` for the checks, with the retry wait the run was set up with. */
-export const getJson = <T>(url: string, opts: JsonOptions = {}) => rawGetJson<T>(url, { baseDelayMs, ...opts });
+export const getJson = <T>(url: string, opts: JsonOptions = {}) => {
+  currentGuard().ensure();
+  return rawGetJson<T>(url, { baseDelayMs, ...opts });
+};

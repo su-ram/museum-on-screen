@@ -1,7 +1,7 @@
 import { getJson, confirm, rateGate } from "../common.js";
 import type { Checker } from "../types.js";
 
-/** One request per artwork, kept under the 20 a second the Met asks for. */
+/** One request per artwork. The Met says up to 80 a second is fine; we stay under 20. */
 export const met: Checker = async (artworks) => {
   const gate = rateGate(18);
   return confirm(artworks, new Set(), async (a) => {
