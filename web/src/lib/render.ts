@@ -1,5 +1,7 @@
 import sharp from "sharp";
 import { limitsFor, MuseumFetchError, openMuseumFile, readLimited } from "./museumFetch";
+import { cropImage, CropError } from "./cropImage.ts";
+import type { Box } from "./crop.ts";
 import { DEVICES, FIT_BACKGROUND, JPEG_QUALITY, requiredScale, type DeviceType, type FitMode } from "./devices";
 
 const MAX_PIXELS = 400_000_000;
@@ -54,6 +56,22 @@ export async function renderWallpaper(originalUrl: string, device: DeviceType, m
       return await base.resize(width, height, { fit: "contain", background: FIT_BACKGROUND }).jpeg(jpeg).toBuffer();
     }
     return await base.resize(width, height, { fit: "cover", position: "centre" }).jpeg(jpeg).toBuffer();
+  } finally {
+    release();
+  }
+}
+
+/** Cuts a visitor-chosen part out of the museum's original (shares the render concurrency limit). */
+export async function renderCrop(originalUrl: string, box: Box, device: DeviceType | null, museum?: string): Promise<Buffer> {
+  await acquire();
+  try {
+    const input = await download(originalUrl, museum);
+    try {
+      return await cropImage(input, box, device);
+    } catch (e) {
+      if (e instanceof CropError) throw new RenderError(e.status, e.message);
+      throw e;
+    }
   } finally {
     release();
   }

@@ -13,7 +13,9 @@
     "ingest:all": "node --env-file-if-exists=.env --import tsx src/ingest-all.ts",
     "backfill:europeana-size": "node --env-file-if-exists=.env --import tsx src/backfill-europeana-size.ts",
     "backup": "node --env-file-if-exists=.env --import tsx src/backup.ts",
-    "process": "node --env-file-if-exists=.env --import tsx src/pipeline.ts"
+    "process": "node --env-file-if-exists=.env --import tsx src/pipeline.ts",
+    "check:license": "node --env-file-if-exists=.env --import tsx src/license/check-license.ts",
+    "check:terms": "node --env-file-if-exists=.env --import tsx src/license/check-terms.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
