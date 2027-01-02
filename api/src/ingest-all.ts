@@ -6,7 +6,8 @@
  *   npm run ingest:all -- --budget 150000          # stop after ~150k rows (DB size guard)
  *   npm run ingest:all -- --museum cleveland --museum aic
  *   npm run ingest:all -- --reset                  # forget saved progress
- *   npm run ingest:all -- --museum met --met-department 11 --dry-run --budget 500   # Met: paintings only, count without saving
+ *   npm run ingest:all -- --museum met --state data/ingest-met.json --dry-run   # Met paintings: count only, no DB write
+ *   (--budget also counts rows saved by earlier runs in the same state file, so give a new museum its own --state)
  *   npm run ingest:all -- --museum rijks --rijks-type painting --dry-run --budget 100   # parse only, no DB write
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -385,5 +386,5 @@ for (const s of sources) {
   log(`start ${s} (budget ${state.total}/${budget})`);
   try { await jobs[s](); } catch (e) { log(`[${s}] stopped: ${(e as Error).message}`); }
 }
-log(`finished: ${state.total} rows upserted this run-set${overBudget() ? " (budget reached)" : ""}`);
+log(`finished: ${state.total} rows ${argv.includes("--dry-run") ? "found (dry run, nothing saved)" : "upserted this run-set"}${overBudget() ? " (budget reached)" : ""}`);
 process.exit(0);
