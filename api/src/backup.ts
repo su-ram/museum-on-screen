@@ -28,6 +28,8 @@ async function ask<T>(what: string, query: () => PromiseLike<Answer<T>>): Promis
   }
 }
 
+interface Row { id: string; museum?: string }
+
 /** Writes every row as one JSON line, walking the table in id order. Returns the rows per museum, if it has one. */
 async function dump(table: string) {
   const gz = createGzip();
@@ -35,9 +37,9 @@ async function dump(table: string) {
   const museums = new Map<string, number>();
   let total = 0;
   for (let last: string | null = null; ; ) {
-    const { data } = await ask(`${table} after ${last ?? "start"}`, () => {
+    const { data }: Answer<Row[]> = await ask(`${table} after ${last ?? "start"}`, () => {
       const q = supabase.from(table).select("*").order("id").limit(1000);
-      return (last ? q.gt("id", last) : q) as unknown as PromiseLike<Answer<{ id: string; museum?: string }[]>>;
+      return (last ? q.gt("id", last) : q) as unknown as PromiseLike<Answer<Row[]>>;
     });
     if (!data.length) break; // not "a short page": the server may cap pages below 1000
     if (!gz.write(data.map((r) => JSON.stringify(r) + "\n").join(""))) await once(gz, "drain");
