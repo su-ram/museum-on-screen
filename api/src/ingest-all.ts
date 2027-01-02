@@ -8,6 +8,7 @@
  *   npm run ingest:all -- --reset                  # forget saved progress
  *   npm run ingest:all -- --museum met --state data/ingest-met.json --dry-run   # Met paintings: count only, no DB write
  *   (--budget also counts rows saved by earlier runs in the same state file, so give a new museum its own --state)
+ *   npm run ingest:all -- --museum met --met-department 6 --met-classification Paintings,Prints --state data/ingest-met-asia.json --dry-run
  *   npm run ingest:all -- --museum met --retry-failed   # only the ids in data/ingest-failures.json (met, rijks)
  *   npm run ingest:all -- --museum rijks --rijks-type painting --dry-run --budget 100   # parse only, no DB write
  */
@@ -15,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { upsertArtworks } from "./db.js";
 import { europeanaSize } from "./europeana-size.js";
 import { EU_FILTERS, EU_PROVIDERS, europeanaArtwork, europeanaKey } from "./museums/europeana.js";
+import { bigEnough, classificationLabel, fetchImageSize, matchesClassification, metArtist, parseClassifications } from "./museums/met-asia.js";
 import { FailureLog, fetchEach } from "./failures.js";
 import { getJson, mapLimit } from "./http.js";
 import type { Artwork, MuseumSource } from "./types.js";
@@ -113,10 +115,14 @@ async function aic() {
 // ---- The Met: ~490k objects in /objects; one request per object ------------------------------
 // Default: department 11 (European Paintings). Use --met-department 11,21 to pick others, or
 // --met-department all for everything (may exceed DB size). Department ids: /public/collection/v1/departments.
-interface MetObject { objectID: number; isPublicDomain: boolean; primaryImage: string; primaryImageSmall: string; title: string; artistDisplayName: string; objectURL: string; objectDate: string; creditLine: string }
+interface MetObject { objectID: number; isPublicDomain: boolean; primaryImage: string; primaryImageSmall: string; title: string; artistDisplayName: string; objectURL: string; objectDate: string; creditLine: string; classification?: string; culture?: string }
 
 const metDept = (flag("met-department")[0] ?? "11").replace(/\s/g, "");
 if (metDept !== "all" && !/^\d+(\|\d+)*$/.test(metDept.replace(/,/g, "|"))) throw new Error(`invalid --met-department: ${metDept}`);
+// --met-classification Paintings,Prints,Calligraphy keeps only works whose `classification` matches (default: all).
+// With it set, the image's width/height are read from the file header and works too small for every device are skipped.
+const metClasses = parseClassifications(flag("met-classification")[0]);
+const metStats = { kept: new Map<string, number>(), notPublic: 0, otherClass: 0, noSize: 0, small: 0 };
 // The Met allows 80 req/s; keep request starts >= 15ms apart (~66/s) across all workers.
 const MET_GAP_MS = 15;
 let metNext = 0;
@@ -132,14 +138,40 @@ const MET = "https://collectionapi.metmuseum.org/public/collection/v1";
 /** Fetches and stores the given objects; the ones the API doesn't give us go to the failure log. */
 async function metObjects(ids: string[]) {
   const get = (id: string) => getJson<MetObject>(`${MET}/objects/${id}`, { retries: 4, throttle: metThrottle });
-  await fetchEach(failures, "met", ids, 6, get, (objs) => flush(objs
-    .filter((o) => o.isPublicDomain && o.primaryImage)
-    .map((o) => ({
-      id: `met:${o.objectID}`, source: "met", sourceId: String(o.objectID), title: o.title, artist: o.artistDisplayName || "Unknown",
-      originalImageUrl: o.primaryImage, thumbnailUrl: o.primaryImageSmall || undefined,
-      year: o.objectDate || undefined, creditLine: o.creditLine || undefined,
-      isPublicDomain: true, sourceMuseum: "The Metropolitan Museum of Art", license: "CC0", sourceUrl: o.objectURL,
-    }))));
+  await fetchEach(failures, "met", ids, 6, get, async (objs) => {
+    const out: Artwork[] = [];
+    const candidates = objs.filter((o) => {
+      if (!o.isPublicDomain || !o.primaryImage) { metStats.notPublic++; return false; }
+      if (!matchesClassification(o.classification, metClasses)) { metStats.otherClass++; return false; }
+      return true;
+    });
+    // Size check only when filtering by kind; the header read uses the same request-rate limit.
+    const sizes = metClasses.length
+      ? await mapLimit(candidates, 6, async (o) => { await metThrottle(); return fetchImageSize(o.primaryImage); })
+      : candidates.map(() => undefined);
+    candidates.forEach((o, i) => {
+      const size = sizes[i];
+      if (metClasses.length && !size) { metStats.noSize++; return; }
+      if (metClasses.length && !bigEnough(size!)) { metStats.small++; return; }
+      const label = classificationLabel(o.classification);
+      metStats.kept.set(label, (metStats.kept.get(label) ?? 0) + 1);
+      out.push({
+        id: `met:${o.objectID}`, source: "met", sourceId: String(o.objectID), title: o.title, artist: metArtist(o),
+        originalImageUrl: o.primaryImage, thumbnailUrl: o.primaryImageSmall || undefined,
+        width: size?.width, height: size?.height,
+        year: o.objectDate || undefined, creditLine: o.creditLine || undefined,
+        isPublicDomain: true, sourceMuseum: "The Metropolitan Museum of Art", license: "CC0", sourceUrl: o.objectURL,
+      });
+    });
+    await flush(out);
+  });
+}
+
+function metReport() {
+  const { kept, notPublic, otherClass, noSize, small } = metStats;
+  if (!kept.size && !notPublic && !otherClass && !noSize && !small) return;
+  log(`[met] skipped: ${notPublic} not public/no image, ${otherClass} other classification, ${noSize} size unknown, ${small} too small for every device`);
+  log(`[met] ${dryRun ? "would add" : "added"} by kind: ${[...kept].map(([k, n]) => `${k}=${n}`).join(", ") || "none"}`);
 }
 
 async function met() {
@@ -398,5 +430,6 @@ for (const s of sources) {
   if (left) log(`[${s}] ${left} artworks could not be fetched${dryRun ? "" : `; see ${FAILURES}, then run again with --retry-failed`}`);
 }
 if (retryFailed) save();
+metReport();
 log(`finished: ${state.total} rows ${dryRun ? "found (dry run, nothing saved)" : "upserted this run-set"}${overBudget() ? " (budget reached)" : ""}`);
 process.exit(0);
