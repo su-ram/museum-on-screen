@@ -1,4 +1,5 @@
 import { db, wallpaperUrl } from "./supabase";
+import { dbError } from "./apiError";
 import { fixTotal, isUuid, planAfter, planBefore, seedStart, ttlCache, type Step } from "./paging";
 import { searchFilter } from "./search";
 import { HIDDEN_MUSEUMS, ORIENTATIONS, type DeviceType, type FitMode, type Orientation } from "./devices";
@@ -110,7 +111,7 @@ export async function listArtworks(
       // but makes Postgres collect the matches from the search index instead (#24).
       if (few) query = query.order("focal_point_x");
       const res = await query.order("id", { ascending: s.asc }).limit(need);
-      if (res.error) throw new Error(res.error.message);
+      if (res.error) throw dbError(res.error);
       rows = rows.concat((res.data ?? []) as unknown as Raw[]);
     }
     return rows;
@@ -174,7 +175,7 @@ export async function getArtwork(id: string): Promise<Artwork | null> {
     .eq("id", id)
     .eq("is_public_domain", true)
     .maybeSingle();
-  if (error) throw new Error(error.message);
+  if (error) throw dbError(error);
   return data && !HIDDEN_MUSEUMS.includes(data.museum) ? hydrate(data as unknown as Raw) : null;
 }
 
@@ -186,7 +187,7 @@ export async function getWallpaper(id: string) {
     .eq("id", id)
     .eq("artworks.is_public_domain", true)
     .maybeSingle();
-  if (error) throw new Error(error.message);
+  if (error) throw dbError(error);
   if (!data) return null;
   const w = data as unknown as Omit<Wallpaper, "url"> & { artworks: { title: string; artist: string } };
   return { ...w, url: wallpaperUrl(w.storage_path) };
