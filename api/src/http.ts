@@ -29,6 +29,7 @@ export async function getJson<T>(url: string, { retries = 2, timeoutMs = 30_000,
   for (let attempt = 0; ; attempt++) {
     await throttle?.();
     let reason: string | undefined;
+    let status: number | undefined;
     let retryAfter: string | null = null;
     try {
       const res = await fetch(url, {
@@ -38,18 +39,23 @@ export async function getJson<T>(url: string, { retries = 2, timeoutMs = 30_000,
       if (res.ok) return (await res.json()) as T;
       await res.body?.cancel();
       reason = `HTTP ${res.status}`;
-      if (res.status !== 429 && res.status < 500) throw new PermanentError(`${reason} for ${where}`);
+      status = res.status;
+      if (res.status !== 429 && res.status < 500) throw new PermanentError(`${reason} for ${where}`, res.status);
       retryAfter = res.headers.get("retry-after");
     } catch (e) {
       if (e instanceof PermanentError) throw e;
       const err = e as Error & { cause?: { code?: string } };
       reason ??= err.name === "TimeoutError" ? `timeout after ${timeoutMs}ms` : (err.cause?.code ?? err.message);
     }
-    if (attempt >= retries) throw new Error(`${reason} for ${where} (${attempt + 1} tries)`);
+    if (attempt >= retries) throw new HttpError(`${reason} for ${where} (${attempt + 1} tries)`, status);
     await new Promise((r) => setTimeout(r, retryDelay(attempt, retryAfter, baseDelayMs)));
   }
 }
-class PermanentError extends Error {}
+/** Failed request. `status` is the last HTTP status, if the server answered at all (so callers can tell 404 from a timeout). */
+export class HttpError extends Error {
+  constructor(message: string, readonly status?: number) { super(message); }
+}
+class PermanentError extends HttpError {}
 
 /** Run `fn` over items with bounded concurrency, preserving order. */
 export async function mapLimit<T, R>(items: T[], limit: number, fn: (t: T) => Promise<R>): Promise<R[]> {
