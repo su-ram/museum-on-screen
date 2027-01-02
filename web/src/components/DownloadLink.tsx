@@ -2,6 +2,10 @@
 
 import { useState } from "react";
 
+// How long to wait for the server to start answering: its longest museum limit (90s) plus making the image.
+// The download itself isn't timed here; a large original on a slow connection may take minutes.
+const ANSWER_TIMEOUT_MS = 120_000;
+
 /**
  * Download link that works like a normal <a href> without JS, but with JS shows a "creating…" state
  * while the server renders the wallpaper (can take several seconds), then saves the file.
@@ -19,8 +23,11 @@ export function DownloadLink({
     if (busy) return;
     setBusy(true);
     setError("");
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ANSWER_TIMEOUT_MS);
     try {
-      const res = await fetch(href);
+      const res = await fetch(href, { signal: ctrl.signal });
+      clearTimeout(timer);
       if (!res.ok) {
         const json = await res.json().catch(() => ({}));
         throw new Error(json.error ?? "다운로드하지 못했어요. 잠시 후 다시 시도해 주세요.");
@@ -36,8 +43,15 @@ export function DownloadLink({
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
     } catch (err) {
-      setError((err as Error).message);
+      setError(
+        ctrl.signal.aborted
+          ? "시간이 너무 오래 걸려서 멈췄어요. 미술관 서버가 느린 것 같아요. 잠시 후 다시 시도해 주세요."
+          : err instanceof TypeError // what browsers throw when the connection breaks, also halfway through the file
+            ? "내려받다가 연결이 끊겼어요. 미술관 서버나 인터넷 연결이 불안정한 것 같아요. 잠시 후 다시 시도해 주세요."
+            : (err as Error).message,
+      );
     } finally {
+      clearTimeout(timer);
       setBusy(false);
     }
   }

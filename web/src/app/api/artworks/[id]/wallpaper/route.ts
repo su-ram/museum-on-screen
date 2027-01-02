@@ -27,7 +27,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   if (stored) return NextResponse.redirect(new URL(`/api/wallpapers/${stored.id}/download`, url), 307);
 
   try {
-    const body = await renderWallpaper(a.original_url, device, mode);
+    const body = await renderWallpaper(a.original_url, device, mode, a.museum);
     return new Response(new Uint8Array(body), {
       headers: {
         "Content-Type": "image/jpeg",
