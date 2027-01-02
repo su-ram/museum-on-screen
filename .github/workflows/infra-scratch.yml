@@ -4,27 +4,35 @@ on:
     branches: [claude/infra-check]
 permissions: {}
 jobs:
-  t:
+  cloudshell:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {contents: read}
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: [infra/terraform, infra/terraform/bootstrap]
-    defaults: {run: {working-directory: "${{ matrix.dir }}"}}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - uses: hashicorp/setup-terraform@v3
-        with: {terraform_version: 1.17.3, terraform_wrapper: false}
-      - run: terraform fmt -diff
-      - run: terraform init -backend=false -input=false
-      - if: always()
-        run: terraform validate
-      - if: always()
-        run: terraform test -verbose -no-color
-      - if: always()
-        run: |
-          terraform providers lock -platform=darwin_arm64 -platform=darwin_amd64 -platform=linux_amd64 -platform=linux_arm64
-          cat .terraform.lock.hcl
+      - run: |
+          cat > /tmp/in.sh <<'S'
+          set -e
+          dnf install -y -q git sudo time procps-ng >/dev/null 2>&1
+          cd ~
+          # --- block 1
+          sudo yum install -y -q yum-utils shadow-utils >/dev/null
+          sudo yum-config-manager --add-repo https://rpm.releases.hashicorp.com/AmazonLinux/hashicorp.repo >/dev/null
+          sudo yum install -y -q terraform-1.17.3 || sudo yum install -y -q terraform
+          terraform version
+          git clone -q --depth 1 -b agent/issue-123-105 https://github.com/su-ram/museum-on-screen
+          export TF_PLUGIN_CACHE_DIR=/tmp/tf-cache; mkdir -p $TF_PLUGIN_CACHE_DIR
+          cd ~/museum-on-screen/infra/terraform/bootstrap
+          terraform init -input=false | tail -3
+          cd ..
+          printf 'terraform {\n  backend "local" {}\n}\n' > preview_override.tf
+          terraform init -input=false | tail -3
+          echo "--- test, memory"; command time -v terraform test 2>&1 | grep -E "Success|Maximum|Elapsed"
+          cat /sys/fs/cgroup/memory.peak || true
+          echo "--- plan without keys"; terraform plan -input=false -no-color 2>&1 | tail -8 || true
+          rm preview_override.tf
+          echo "--- s3 init without keys"; terraform init -reconfigure -input=false -backend-config="bucket=museum-on-screen-tfstate-x" 2>&1 | tail -6 || true
+          du -sh ~ /tmp/tf-cache; git status --short
+          S
+          docker run --rm --memory 2g --memory-swap 2g --cpus 1 -v /tmp/in.sh:/in.sh amazonlinux:2023 bash /in.sh
