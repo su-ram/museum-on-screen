@@ -8,12 +8,14 @@
  *   npm run ingest:all -- --reset                  # forget saved progress
  *   npm run ingest:all -- --museum met --state data/ingest-met.json --dry-run   # Met paintings: count only, no DB write
  *   (--budget also counts rows saved by earlier runs in the same state file, so give a new museum its own --state)
+ *   npm run ingest:all -- --museum met --retry-failed   # only the ids in data/ingest-failures.json (met, rijks)
  *   npm run ingest:all -- --museum rijks --rijks-type painting --dry-run --budget 100   # parse only, no DB write
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { upsertArtworks } from "./db.js";
 import { europeanaSize } from "./europeana-size.js";
 import { EU_FILTERS, EU_PROVIDERS, europeanaArtwork, europeanaKey } from "./museums/europeana.js";
+import { FailureLog, fetchEach } from "./failures.js";
 import { getJson, mapLimit } from "./http.js";
 import type { Artwork, MuseumSource } from "./types.js";
 
@@ -22,18 +24,21 @@ const flag = (n: string) => argv.flatMap((a, i) => (a === `--${n}` && argv[i + 1
 const budget = Number(flag("budget")[0] ?? 150_000);
 const sources = (flag("museum").length ? flag("museum") : ["cleveland", "aic", "met"]) as MuseumSource[];
 const STATE = flag("state")[0] ?? "data/ingest-state.json";
+const FAILURES = flag("failures")[0] ?? "data/ingest-failures.json";
+const dryRun = argv.includes("--dry-run");
+const failures = new FailureLog(FAILURES, dryRun);
 
 interface State { smithsonian: { unit: number; start: number; done: boolean }; europeana: { provider: number; cursor: string; done: boolean }; rijks: { next: string | null; done: boolean }; smk: { offset: number; done: boolean }; nga: { done: boolean }; cleveland: { skip: number; done: boolean }; aic: { page: number; done: boolean }; met: { ids: number[] | null; idx: number; done: boolean; dept?: string }; total: number }
 const fresh = (): State => ({ smithsonian: { unit: 0, start: 0, done: false }, europeana: { provider: 0, cursor: "*", done: false }, rijks: { next: null, done: false }, smk: { offset: 0, done: false }, nga: { done: false }, cleveland: { skip: 0, done: false }, aic: { page: 1, done: false }, met: { ids: null, idx: 0, done: false }, total: 0 });
 mkdirSync("data", { recursive: true });
 const state: State = argv.includes("--reset") || !existsSync(STATE) ? fresh() : { ...fresh(), ...JSON.parse(readFileSync(STATE, "utf8")) };
-const save = () => { if (!argv.includes("--dry-run")) writeFileSync(STATE, JSON.stringify(state)); }; // dry-run never touches saved progress
+const save = () => { if (!dryRun) writeFileSync(STATE, JSON.stringify(state)); }; // dry-run never touches saved progress
 const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 
 async function flush(list: Artwork[]) {
   const uniq = [...new Map(list.map((a) => [a.id, a])).values()];
   if (!uniq.length) return;
-  if (argv.includes("--dry-run")) { for (const a of uniq.slice(0, 3)) console.log(JSON.stringify(a)); state.total += uniq.length; return; }
+  if (dryRun) { for (const a of uniq.slice(0, 3)) console.log(JSON.stringify(a)); state.total += uniq.length; return; }
   for (let attempt = 0; ; attempt++) {
     try { await upsertArtworks(uniq); break; }
     catch (e) { if (attempt >= 4) throw e; log(`upsert retry: ${(e as Error).message}`); await new Promise((r) => setTimeout(r, 3000 * (attempt + 1))); }
@@ -51,7 +56,7 @@ async function cleveland() {
   while (!state.cleveland.done && !overBudget()) {
     const url = `https://openaccess-api.clevelandart.org/api/artworks/?has_image=1&cc0=1&limit=${LIMIT}&skip=${state.cleveland.skip}` +
       `&fields=id,title,url,creation_date,creditline,share_license_status,creators,images`;
-    const { data } = await getJson<{ data: CmaArtwork[] }>(url, 4);
+    const { data } = await getJson<{ data: CmaArtwork[] }>(url, { retries: 4 });
     const out: Artwork[] = [];
     for (const a of data) {
       if (a.share_license_status !== "CC0") continue;
@@ -82,7 +87,7 @@ async function aic() {
   const fields = "id,title,artist_title,image_id,is_public_domain,date_display,credit_line,thumbnail";
   while (!state.aic.done && !overBudget()) {
     const res = await getJson<{ data: AicArtwork[]; config: { iiif_url: string; website_url: string } }>(
-      `https://api.artic.edu/api/v1/artworks?limit=${LIMIT}&page=${state.aic.page}&fields=${fields}`, 4);
+      `https://api.artic.edu/api/v1/artworks?limit=${LIMIT}&page=${state.aic.page}&fields=${fields}`, { retries: 4 });
     const { data, config } = res;
     const out: Artwork[] = [];
     for (const a of data) {
@@ -122,12 +127,25 @@ async function metThrottle() {
   if (at > now) await new Promise((r) => setTimeout(r, at - now));
 }
 
+const MET = "https://collectionapi.metmuseum.org/public/collection/v1";
+
+/** Fetches and stores the given objects; the ones the API doesn't give us go to the failure log. */
+async function metObjects(ids: string[]) {
+  const get = (id: string) => getJson<MetObject>(`${MET}/objects/${id}`, { retries: 4, throttle: metThrottle });
+  await fetchEach(failures, "met", ids, 6, get, (objs) => flush(objs
+    .filter((o) => o.isPublicDomain && o.primaryImage)
+    .map((o) => ({
+      id: `met:${o.objectID}`, source: "met", sourceId: String(o.objectID), title: o.title, artist: o.artistDisplayName || "Unknown",
+      originalImageUrl: o.primaryImage, thumbnailUrl: o.primaryImageSmall || undefined,
+      year: o.objectDate || undefined, creditLine: o.creditLine || undefined,
+      isPublicDomain: true, sourceMuseum: "The Metropolitan Museum of Art", license: "CC0", sourceUrl: o.objectURL,
+    }))));
+}
+
 async function met() {
-  const BASE = "https://collectionapi.metmuseum.org/public/collection";
   if (!state.met.ids || state.met.dept !== metDept) {
     const q = metDept === "all" ? "" : `?departmentIds=${metDept.split(",").join("|")}`;
-    await metThrottle();
-    const r = await getJson<{ total: number; objectIDs: number[] | null }>(`${BASE}/v1/objects${q}`, 4);
+    const r = await getJson<{ total: number; objectIDs: number[] | null }>(`${MET}/objects${q}`, { retries: 4, timeoutMs: 120_000, throttle: metThrottle });
     state.met = { ids: r.objectIDs ?? [], idx: 0, done: false, dept: metDept };
     save();
     log(`[met] department=${metDept}: ${r.objectIDs?.length ?? 0} candidate ids (not all have public-domain images)`);
@@ -137,21 +155,7 @@ async function met() {
   while (!state.met.done && !overBudget()) {
     const slice = ids.slice(state.met.idx, state.met.idx + CHUNK);
     if (!slice.length) { state.met.done = true; save(); break; }
-    const objs = await mapLimit(slice, 6, async (id) => {
-      await metThrottle();
-      try { return await getJson<MetObject>(`${BASE}/v1/objects/${id}`, 4); } catch { return null; }
-    });
-    const out: Artwork[] = [];
-    for (const o of objs) {
-      if (!o || !o.isPublicDomain || !o.primaryImage) continue;
-      out.push({
-        id: `met:${o.objectID}`, source: "met", sourceId: String(o.objectID), title: o.title, artist: o.artistDisplayName || "Unknown",
-        originalImageUrl: o.primaryImage, thumbnailUrl: o.primaryImageSmall || undefined,
-        year: o.objectDate || undefined, creditLine: o.creditLine || undefined,
-        isPublicDomain: true, sourceMuseum: "The Metropolitan Museum of Art", license: "CC0", sourceUrl: o.objectURL,
-      });
-    }
-    await flush(out);
+    await metObjects(slice.map(String));
     state.met.idx += CHUNK;
     save();
     if ((state.met.idx / CHUNK) % 5 === 0) log(`[met] ${state.met.idx}/${ids.length} total=${state.total}`);
@@ -171,7 +175,7 @@ async function smk() {
   const ROWS = 100;
   while (!state.smk.done && !overBudget()) {
     const url = `https://api.smk.dk/api/v1/art/search/?keys=*&filters=${encodeURIComponent("[public_domain:true],[has_image:true]")}&offset=${state.smk.offset}&rows=${ROWS}&lang=en`;
-    const { items } = await getJson<{ items: SmkItem[] }>(url, 4);
+    const { items } = await getJson<{ items: SmkItem[] }>(url, { retries: 4 });
     const out: Artwork[] = [];
     for (const a of items) {
       if (!a.public_domain || !a.image_iiif_id) continue;
@@ -294,18 +298,17 @@ function rijksArtwork(o: any): Artwork | null {
   };
 }
 
+async function rijksObjects(ids: string[]) {
+  const get = (id: string) => getJson<any>(id, { retries: 4, headers: { Accept: "application/ld+json" } });
+  await fetchEach(failures, "rijks", ids, 5, get, (objs) => flush(objs.map(rijksArtwork).filter((a) => a !== null)));
+}
+
 async function rijks() {
   let url = state.rijks.next ?? `https://data.rijksmuseum.nl/search/collection?imageAvailable=true&type=${encodeURIComponent(rijksType)}`;
   while (!state.rijks.done && !overBudget()) {
-    const page = await getJson<any>(url, 4);
+    const page = await getJson<any>(url, { retries: 4 });
     const ids: string[] = (page.orderedItems ?? []).map((i: any) => i.id);
-    const objs = await mapLimit(ids, 5, async (id) => {
-      try {
-        const res = await fetch(id, { headers: { Accept: "application/ld+json", "User-Agent": "museum-on-screen/0.1" } });
-        return res.ok ? await res.json() : null;
-      } catch { return null; }
-    });
-    await flush(objs.map((o) => (o ? rijksArtwork(o) : null)).filter((a): a is Artwork => !!a));
+    await rijksObjects(ids);
     const next = page.next?.id as string | undefined;
     if (!next || !ids.length) state.rijks.done = true; else { url = next; state.rijks.next = next; }
     save();
@@ -329,7 +332,7 @@ async function smithsonian() {
     if (!unit) { state.smithsonian.done = true; save(); break; }
     const q = `unit_code:${unit[0]} AND online_media_type:"Images" AND media_usage:"CC0"`;
     const url = `https://api.si.edu/openaccess/api/v1.0/search?${new URLSearchParams({ q, start: String(state.smithsonian.start), rows: String(ROWS), api_key: key })}`;
-    const res = await getJson<any>(url, 4);
+    const res = await getJson<any>(url, { retries: 4 });
     const rows: any[] = res.response?.rows ?? [];
     const out: Artwork[] = [];
     for (const r of rows) {
@@ -368,7 +371,7 @@ async function europeana() {
     if (!provider) { state.europeana.done = true; save(); break; }
     const params = new URLSearchParams({ wskey: key, query: "what:painting OR proxy_dc_type:painting", rows: String(ROWS), cursor: state.europeana.cursor, profile: "standard", media: "true" });
     for (const qf of [...EU_FILTERS, `DATA_PROVIDER:"${provider}"`]) params.append("qf", qf);
-    const res = await getJson<any>(`https://api.europeana.eu/record/v2/search.json?${params}`, 4);
+    const res = await getJson<any>(`https://api.europeana.eu/record/v2/search.json?${params}`, { retries: 4 });
     const items: any[] = res.items ?? [];
     const out = items.map((it) => europeanaArtwork(it, provider)).filter((a): a is Artwork => !!a);
     await mapLimit(out, 5, async (a) => Object.assign(a, await europeanaSize(a.originalImageUrl, a.sourceId, key)));
@@ -381,10 +384,19 @@ async function europeana() {
 }
 
 const jobs: Record<MuseumSource, () => Promise<void>> = { cleveland, aic, met, smk, nga, rijks, smithsonian, europeana };
+// Museums that need one request per artwork, so a single one can go missing. --retry-failed fetches only those again.
+const refetch: Partial<Record<MuseumSource, (ids: string[]) => Promise<void>>> = { met: metObjects, rijks: rijksObjects };
+const retryFailed = argv.includes("--retry-failed");
 for (const s of sources) {
-  if (overBudget()) break;
-  log(`start ${s} (budget ${state.total}/${budget})`);
-  try { await jobs[s](); } catch (e) { log(`[${s}] stopped: ${(e as Error).message}`); }
+  if (!retryFailed && overBudget()) break;
+  log(retryFailed ? `retry ${s}: ${failures.ids(s).length} failed ids` : `start ${s} (budget ${state.total}/${budget})`);
+  try {
+    if (!retryFailed) await jobs[s]();
+    else for (let ids = failures.ids(s); ids.length; ids = ids.slice(200)) await refetch[s]?.(ids.slice(0, 200));
+  } catch (e) { log(`[${s}] stopped: ${(e as Error).message}`); }
+  const left = failures.ids(s).length;
+  if (left) log(`[${s}] ${left} artworks could not be fetched${dryRun ? "" : `; see ${FAILURES}, then run again with --retry-failed`}`);
 }
-log(`finished: ${state.total} rows ${argv.includes("--dry-run") ? "found (dry run, nothing saved)" : "upserted this run-set"}${overBudget() ? " (budget reached)" : ""}`);
+if (retryFailed) save();
+log(`finished: ${state.total} rows ${dryRun ? "found (dry run, nothing saved)" : "upserted this run-set"}${overBudget() ? " (budget reached)" : ""}`);
 process.exit(0);
